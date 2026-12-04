@@ -1,16 +1,17 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
 
 	<PropertyGroup>
 		<TargetFramework>net9.0-windows7.0</TargetFramework>
 		<DefaultItemExcludes>$(DefaultItemExcludes);artifacts\**</DefaultItemExcludes>
 		<UseWindowsForms>true</UseWindowsForms>
+		<UseWPF>true</UseWPF>
 		<GeneratePackageOnBuild>true</GeneratePackageOnBuild>
 		<!-- Generates XML documentation file for IntelliSense in consuming apps / NuGet users -->
 		<GenerateDocumentationFile>true</GenerateDocumentationFile>
 		<!-- Suppresses warning for public members without XML comments -->
 		<NoWarn>$(NoWarn);1591</NoWarn>
 		<PackageId>Aarohi</PackageId>
-		<Version>1.0.14.88</Version>
+		<Version>1.0.14.94</Version>
 		<Authors>Aarohi Embedded Systems</Authors>
 		<Company>Aarohi Embedded Systems Pvt. Ltd.</Company>
 		<Description>Aarohi Core.</Description>
@@ -51,7 +52,6 @@
 	  <Compile Update="Classes\DynamicCrudForm.cs" />
 	  <Compile Update="Classes\ExtendedDropDownList.cs" />
 	  <Compile Update="Classes\ExtendedTextBox.cs" />
-	  <Compile Update="SQL\FormSqlConnectionManager.cs" />
 	  <Compile Update="SQL\FormDbSplash.cs" />
 	  <Compile Update="SQL\FormDatabaseCloner.cs" />
 	</ItemGroup>

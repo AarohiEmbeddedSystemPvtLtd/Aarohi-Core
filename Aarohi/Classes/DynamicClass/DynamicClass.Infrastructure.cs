@@ -437,7 +437,8 @@ namespace Aarohi.Classes
             return sqlType switch
             {
                 SqlType.Sqlite => $"\"{table}\"",
-                SqlType.MySql => string.IsNullOrWhiteSpace(schema) ? $"`{table}`" : $"`{s}`.`{table}`",
+                SqlType.MySql => string.IsNullOrWhiteSpace(schema) || schema.Equals("dbo", StringComparison.OrdinalIgnoreCase)
+                    ? $"`{table}`" : $"`{s}`.`{table}`",
                 SqlType.PostgreSql => $"\"{s}\".\"{table}\"",
                 _ => $"[{s}].[{table}]"
             };

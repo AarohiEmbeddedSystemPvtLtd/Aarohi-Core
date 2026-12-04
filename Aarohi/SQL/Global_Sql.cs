@@ -8,6 +8,7 @@ using System.Linq;
 using System.Text;
 using System.Threading.Tasks;
 using System.Windows.Forms;
+using OpenFileDialog = System.Windows.Forms.OpenFileDialog;
 
 namespace Aarohi.SQL
 {
@@ -139,7 +140,7 @@ namespace Aarohi.SQL
                         if (cloner.ShowDialog() == DialogResult.OK && !string.IsNullOrEmpty(cloner.ResultConnectionString))
                         {
                             // Success! Registry details are saved by the cloner itself.
-                            if (!OpenSqlManager("Database cloned and configured successfully.\n\nPlease verify and click Save to confirm connection."))
+                            if (!OpenSqlManager("Database cloned successfully. Test the connection, then click Connect."))
                             {
                                 try { Registry.CurrentUser.DeleteSubKeyTree(_regPath, false); } catch { }
                                 throw new OperationCanceledException("SQL configuration was cancelled.");
@@ -162,7 +163,7 @@ namespace Aarohi.SQL
                             string serverName = new SqlConnectionStringBuilder(splash.ResultConnectionString).DataSource;
                             SaveSqlSettingsToRegistry(_regPath, serverName, _appName);
 
-                            if (!OpenSqlManager("Database created successfully from template.\n\nPlease verify and click Save to confirm configuration."))
+                            if (!OpenSqlManager("Database created from the template. Test the connection, then click Connect."))
                             {
                                 try
                                 {
@@ -378,9 +379,30 @@ namespace Aarohi.SQL
 
         private bool OpenSqlManager(string message)
         {
-            MessageBox.Show(message, $"{_appName} - SQL Connection", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-            using var frm = new FormSqlConnectionManager(_appName);
-            return frm.ShowDialog() == DialogResult.OK;
+            return TryConfigureConnection(_appName, message, out _);
+        }
+
+        public static bool TryConfigureConnection(string appName, string? message, out string connectionString)
+        {
+            string registryPath = $@"Software\Aarohi Embedded Systems Pvt Ltd\{NormalizeAppName(appName)}\Database";
+            TryBuildConnectionStringFromRegistry(registryPath, out string existing, out _);
+            var dialog = new DatabaseConnectionWindow(Aarohi.Classes.SqlType.SqlServer, message,
+                sqlServerOnly: true, initialConnectionString: existing);
+            connectionString = "";
+            if (dialog.ShowDialog() != true || dialog.ConnectionString is not string selected)
+                return false;
+
+            var settings = new SqlConnectionStringBuilder(selected);
+            using var key = Registry.CurrentUser.CreateSubKey(registryPath)
+                ?? throw new InvalidOperationException("Unable to open the database settings registry key.");
+            key.SetValue("Server", settings.DataSource);
+            key.SetValue("Database", settings.InitialCatalog);
+            key.SetValue("AuthMode", settings.IntegratedSecurity ? "Windows" : "SQL");
+            key.SetValue("UserName", settings.UserID);
+            key.SetValue("Password", RegistryHelper.Encrypt(settings.Password));
+            key.SetValue("TrustServerCertificate", settings.TrustServerCertificate ? "1" : "0");
+            connectionString = selected;
+            return true;
         }
 
         private static string NormalizeAppName(string appName)

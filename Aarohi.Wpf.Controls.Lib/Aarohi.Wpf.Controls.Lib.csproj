@@ -1,13 +1,13 @@
 <Project Sdk="Microsoft.NET.Sdk">
     <PropertyGroup>
-        <TargetFramework>net9.0-windows</TargetFramework>
+        <TargetFramework>net9.0-windows7.0</TargetFramework>
         <Nullable>enable</Nullable>
         <UseWPF>true</UseWPF>
         <ImplicitUsings>enable</ImplicitUsings>
 		<GenerateAppxPackageOnBuild>true</GenerateAppxPackageOnBuild>
         <!-- 1. Package Identity (Essential for NuGet) -->
         <PackageId>Aarohi.Wpf.Controls</PackageId>  
-        <Version>1.0.0.85</Version>
+        <Version>1.0.0.87</Version>
         <Authors>Aarohi Embedded Systems</Authors>
         <Company>Aarohi Embedded Systems Pvt. Ltd.</Company>
 		<PackageLicenseExpression>MIT</PackageLicenseExpression>
@@ -21,15 +21,12 @@
 
     <ItemGroup>
         <!-- Dependencies -->
+        <PackageReference Include="Aarohi" Version="1.0.14.92" />
         <PackageReference Include="Aarohi.Designer" Version="1.0.10" />
         <PackageReference Include="Aarohi.ExtendedUI" Version="1.0.3" />
         <PackageReference Include="Microsoft.Data.SqlClient" Version="6.1.2" />
         <PackageReference Include="ncalc" Version="1.3.8" />
         <!-- 3. Corrected Image Path: Removed leading backslash -->
         <None Include="Resources\Images\Aarohi.jpg" Pack="true" PackagePath="." />
-    </ItemGroup>
-
-    <ItemGroup>
-      <ProjectReference Include="..\Aarohi\Aarohi.csproj" />
     </ItemGroup>
 </Project>
