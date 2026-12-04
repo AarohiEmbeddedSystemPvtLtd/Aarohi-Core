@@ -1,8 +1,8 @@
 ﻿using System.Data;
+using System.Data.Common;
 using System.Text.RegularExpressions;
 using Aarohi.Classes;
 using Aarohi.Wpf.Controls.Lib.Controls.DataGridView;
-using Microsoft.Data.SqlClient;
 
 namespace Aarohi.Wpf.Controls.Lib.TableSystem;
 
@@ -212,7 +212,7 @@ public sealed class DynamicClassBackgroundTableSource : IDisposable
         int fetch,
         CancellationToken cancellationToken)
     {
-        Func<SqlConnection>? connectionFactory;
+        Func<DbConnection>? connectionFactory;
         try
         {
             if (DynamicClass.ConnectionFactory is null)
@@ -221,26 +221,34 @@ public sealed class DynamicClassBackgroundTableSource : IDisposable
             }
             else
             {
-                connectionFactory = () => (SqlConnection)DynamicClass.ConnectionFactory();
+                connectionFactory = DynamicClass.ConnectionFactory;
             }
         }
         catch (InvalidOperationException ex) when (ex.Message.Contains("ConnectionFactory", StringComparison.OrdinalIgnoreCase))
         {
-            throw new InvalidOperationException("SQL connection is not configured.", ex);
+            throw new InvalidOperationException("Database connection is not configured.", ex);
         }
 
         if (connectionFactory is null)
         {
-            throw new InvalidOperationException("SQL connection is not configured.");
+            throw new InvalidOperationException("Database connection is not configured.");
         }
 
-        await using SqlConnection connection = connectionFactory();
+        await using DbConnection connection = connectionFactory();
         await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
 
-        await using SqlCommand command = connection.CreateCommand();
+        await using DbCommand command = connection.CreateCommand();
         command.CommandText = BuildChunkSql(dynamicClass);
-        command.Parameters.AddWithValue("@__offset", offset);
-        command.Parameters.AddWithValue("@__fetch", fetch);
+
+        DbParameter pOffset = command.CreateParameter();
+        pOffset.ParameterName = "@__offset";
+        pOffset.Value = offset;
+        command.Parameters.Add(pOffset);
+
+        DbParameter pFetch = command.CreateParameter();
+        pFetch.ParameterName = "@__fetch";
+        pFetch.Value = fetch;
+        command.Parameters.Add(pFetch);
 
         if (Parameters is not null)
         {
@@ -249,11 +257,14 @@ public sealed class DynamicClassBackgroundTableSource : IDisposable
                 string parameterName = parameter.Key.StartsWith("@", StringComparison.Ordinal)
                     ? parameter.Key
                     : "@" + parameter.Key;
-                command.Parameters.AddWithValue(parameterName, parameter.Value ?? DBNull.Value);
+                DbParameter p = command.CreateParameter();
+                p.ParameterName = parameterName;
+                p.Value = parameter.Value ?? DBNull.Value;
+                command.Parameters.Add(p);
             }
         }
 
-        await using SqlDataReader reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        await using DbDataReader reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         DataTable table = new(dynamicClass.Table);
         table.Load(reader);
         return table;
@@ -261,9 +272,17 @@ public sealed class DynamicClassBackgroundTableSource : IDisposable
 
     private string BuildChunkSql(DynamicClass dynamicClass)
     {
-        string tableName = $"{QuoteIdentifier(dynamicClass.Schema)}.{QuoteIdentifier(dynamicClass.Table)}";
+        bool isSqlite = DynamicClass.DefaultSqlType == SqlType.Sqlite;
+        string tableName = isSqlite
+            ? QuoteIdentifier(dynamicClass.Table)
+            : $"{QuoteIdentifier(dynamicClass.Schema)}.{QuoteIdentifier(dynamicClass.Table)}";
         string whereClause = string.IsNullOrWhiteSpace(WhereSql) ? string.Empty : $" WHERE {WhereSql}";
         string orderBy = ResolveOrderBy(dynamicClass);
+
+        if (isSqlite)
+        {
+            return $"SELECT * FROM {tableName}{whereClause} ORDER BY {orderBy} LIMIT @__fetch OFFSET @__offset";
+        }
 
         return $"SELECT * FROM {tableName}{whereClause} ORDER BY {orderBy} OFFSET @__offset ROWS FETCH NEXT @__fetch ROWS ONLY";
     }

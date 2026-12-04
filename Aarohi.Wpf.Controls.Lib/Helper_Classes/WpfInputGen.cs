@@ -500,7 +500,7 @@ namespace AarohiWpfControls.Helper_Classes
                     object? defaultValue = col.DefaultValue;
                     bool required = col.IsRequired == true || !col.Nullable;
 
-                    FrameworkElement p = Gen(
+                    FrameworkElement p = GenerateInput(
                         table: table,
                         colName: col.Name,
                         inputName: name,
@@ -514,7 +514,8 @@ namespace AarohiWpfControls.Helper_Classes
                         precision: precision,
                         scale: scale,
                         opt: col.HasOptions ? col.Options : null,
-                        defaultValue: defaultValue);
+                        defaultValue: defaultValue,
+                        column: col);
 
                     controls.Add(p);
                 }
@@ -550,7 +551,26 @@ namespace AarohiWpfControls.Helper_Classes
                 int? precision = null,
                 int? scale = null,
                 string[]? opt = null,
-                object? defaultValue = null)
+                object? defaultValue = null) =>
+                GenerateInput(table, colName, inputName, unit, defUnit, selUnit, parameter, required,
+                    titleResourceKey, dataType, precision, scale, opt, defaultValue, column: null);
+
+            private FrameworkElement GenerateInput(
+                string table,
+                string colName,
+                string inputName,
+                string unit,
+                string defUnit,
+                string selUnit,
+                string parameter,
+                bool required,
+                string titleResourceKey,
+                string dataType,
+                int? precision,
+                int? scale,
+                string[]? opt,
+                object? defaultValue,
+                DynamicClass.ColumnInfo? column)
             {
                 StackPanel panel = new StackPanel
                 {
@@ -560,7 +580,7 @@ namespace AarohiWpfControls.Helper_Classes
 
                 TextBlock label = new TextBlock
                 {
-                    Text = inputName.Replace("_", " ") + (required ? "*" : ""),
+                    Text = GeneratedInputLabelEditor.FormatLabel(inputName, required),
                     FontWeight = FontWeights.SemiBold,
                     FontSize = 13,
                     Margin = new Thickness(4, 0, 0, 6),
@@ -568,6 +588,8 @@ namespace AarohiWpfControls.Helper_Classes
                 };
 
                 label.SetResourceReference(TextBlock.ForegroundProperty, titleResourceKey);
+                if (column != null)
+                    GeneratedInputLabelEditor.Attach(label, DynamicDatabaseTable.DefaultSchema, table, column);
                 panel.Children.Add(label);
 
                 double controlHeight = 38;
