@@ -372,7 +372,7 @@ public static class DynamicDatabaseTable
                 string description = specClass.GetField("Description")?.GetValue(null)?.ToString() ?? specClass.Name;
                 string groups = specClass.GetField("Groups")?.GetValue(null)?.ToString() ?? specClass.Name;
 
-                Type? columnsClass = specClass.GetNestedType("Columns", BindingFlags.Public | BindingFlags.Static);
+                Type? columnsClass = specClass.GetNestedType("Columns", BindingFlags.Public | BindingFlags.Static | BindingFlags.IgnoreCase);
                 if (columnsClass == null)
                     continue;
 
@@ -481,6 +481,10 @@ public static class DynamicDatabaseTable
             if (property.Name == "Name" || property.Name == "DataType")
                 continue;
 
+            if (property.Name == "DisplayName" &&
+                !string.IsNullOrWhiteSpace(Convert.ToString(dc.ReadExtendedProperty(property.Name, column.Name))))
+                continue;
+
             object? val = property.GetValue(column);
             if (val == null)
                 continue;
@@ -538,8 +542,8 @@ public static class DynamicDatabaseTable
             classes = classes.Where(t => t.Namespace == targetNamespace);
         }
 
-        // Return only classes that contain a nested static "Columns" class
-        return classes.Where(t => t.GetNestedType("Columns", BindingFlags.Public | BindingFlags.Static) != null);
+        // Return only classes that contain a nested static "Columns" class (case-insensitive)
+        return classes.Where(t => t.GetNestedType("Columns", BindingFlags.Public | BindingFlags.Static | BindingFlags.IgnoreCase) != null);
     }
 
     private static List<Column> GetColumns(Type columnsClass)
