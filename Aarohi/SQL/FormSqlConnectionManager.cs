@@ -53,9 +53,9 @@ namespace Aarohi.SQL
                 _lastDatabaseLoadKey = "";
             };
 
-            _appName = string.IsNullOrWhiteSpace(appName) ? "IPTS" : appName.Trim();
+            _appName = SqlConfigService.NormalizeAppName(appName);
             LabelHeader.Text += $" ({_appName})";
-            _regPath = $@"Software\Aarohi Embedded Systems Pvt Ltd\{_appName}\Database";
+            _regPath = SqlConfigService.GetRegistryPath(_appName);
         }
 
         private void comboBoxAuth_SelectedIndexChanged(object sender, EventArgs e)
@@ -145,51 +145,46 @@ namespace Aarohi.SQL
             comboBoxHostname.DropDownStyle = ComboBoxStyle.DropDown;
             ComboboxDatabaseName.DropDownStyle = ComboBoxStyle.DropDownList;
 
-            try
-            {
-                LoadTrustServerCertificateSetting();
-            }
-            catch (Exception ex)
-            {
-                MessageBox.Show(
-                    "Unable to load Trust Server Certificate setting:\n" +
-                    ex.Message,
-                    "Registry Warning",
-                    MessageBoxButtons.OK,
-                    MessageBoxIcon.Warning);
-            }
-
-
             await LoadSqlServersAsync();
 
             try
             {
-                if (TryLoadSqlSettings(_regPath, out string server, out string database, out bool useWindowsAuth, out string userName, out string password))
+                if (SqlConfigService.TryLoad(_appName, out var config))
                 {
                     // Hostname
-                    if (!string.IsNullOrWhiteSpace(server))
+                    if (!string.IsNullOrWhiteSpace(config.Server))
                     {
-                        int idx = comboBoxHostname.Items.IndexOf(server);
+                        int idx = comboBoxHostname.Items.IndexOf(config.Server);
                         if (idx >= 0)
                             comboBoxHostname.SelectedIndex = idx;
                         else
-                            comboBoxHostname.Text = server;
+                            comboBoxHostname.Text = config.Server;
                     }
 
-                    comboBoxAuth.SelectedIndex = useWindowsAuth ? 0 : 1;
+                    comboBoxAuth.SelectedIndex = config.UseWindowsAuth ? 0 : 1;
 
-                    if (!string.IsNullOrWhiteSpace(database))
+                    if (!string.IsNullOrWhiteSpace(config.Database))
                     {
-                        if (!ComboboxDatabaseName.Items.Contains(database))
+                        if (!ComboboxDatabaseName.Items.Contains(config.Database))
                         {
-                            ComboboxDatabaseName.Items.Add(database);
+                            ComboboxDatabaseName.Items.Add(config.Database);
                         }
 
-                        ComboboxDatabaseName.SelectedItem = database;
+                        ComboboxDatabaseName.SelectedItem = config.Database;
                     }
 
-                    textBoxUserName.Text = userName ?? string.Empty;
-                    textBoxPassword.Text = password ?? string.Empty;
+                    textBoxUserName.Text = config.UserName ?? string.Empty;
+                    textBoxPassword.Text = config.Password ?? string.Empty;
+
+                    _isLoadingTrustServerCertificate = true;
+                    try
+                    {
+                        checkBoxTrustServerCertificate.Checked = config.TrustServerCertificate;
+                    }
+                    finally
+                    {
+                        _isLoadingTrustServerCertificate = false;
+                    }
                 }
                 else
                 {
@@ -503,76 +498,32 @@ namespace Aarohi.SQL
         }
 
 
-        private Task<List<string>> GetDatabaseListAsync(string server, bool useWindowsAuth, string userName, string password)
+        private async Task<List<string>> GetDatabaseListAsync(string server, bool useWindowsAuth, string userName, string password)
         {
-            bool trustCert = checkBoxTrustServerCertificate.Checked;
+            var config = new SqlConfiguration(
+                server,
+                "master",
+                useWindowsAuth,
+                userName,
+                password,
+                checkBoxTrustServerCertificate.Checked,
+                connectTimeout: 30);
 
-            return Task.Run(() =>
+            var (success, dbs, error) = await SqlConfigService.GetDatabaseListAsync(config, timeoutSeconds: 30);
+            if (!success)
             {
-                var result = new List<string>();
+                throw new Exception(
+                    "Failed to connect to SQL Server.\n\n" +
+                    "Reason: " + error + "\n\n" +
+                    "Possible Causes:\n" +
+                    "• Windows Authentication cannot be used for remote SQL Servers.\n" +
+                    "• SQL Server service not running.\n" +
+                    "• SQL Browser disabled.\n" +
+                    "• Wrong credentials (if SQL Auth).\n" +
+                    "• Firewall blocking SQL Server port (1433).");
+            }
 
-                var csBuilder = new SqlConnectionStringBuilder
-                {
-                    DataSource = server,
-                    InitialCatalog = "master",
-                    Encrypt = true,
-                    TrustServerCertificate = trustCert,
-                    ConnectTimeout = 30
-                };
-
-                if (useWindowsAuth)
-                {
-                    csBuilder.IntegratedSecurity = true;
-                }
-                else
-                {
-                    csBuilder.IntegratedSecurity = false;
-                    csBuilder.UserID = userName;
-                    csBuilder.Password = password;
-                }
-
-                using (var conn = new SqlConnection(csBuilder.ConnectionString))
-                {
-                    try
-                    {
-                        conn.Open();
-                    }
-                    catch (SqlException ex)
-                    {
-                        throw new Exception(
-                            "Failed to connect to SQL Server.\n\n" +
-                            "Reason: " + ex.Message + "\n\n" +
-                            "Possible Causes:\n" +
-                            "• Windows Authentication cannot be used for remote SQL Servers.\n" +
-                            "• SQL Server service not running.\n" +
-                            "• SQL Browser disabled.\n" +
-                            "• Wrong credentials (if SQL Auth).\n" +
-                            "• Firewall blocking SQL Server port (1433).");
-                    }
-                    catch (Exception ex)
-                    {
-                        throw new Exception(
-                            "Unexpected error while connecting:\n" + ex.Message);
-                    }
-
-
-                    using (var cmd = conn.CreateCommand())
-                    {
-                        cmd.CommandText = "SELECT name FROM sys.databases ORDER BY name";
-
-                        using (var reader = cmd.ExecuteReader())
-                        {
-                            while (reader.Read())
-                            {
-                                string name = reader.GetString(0);
-                                result.Add(name);
-                            }
-                        }
-                    }
-                }
-
-                return result;
-            });
+            return dbs;
         }
 
         private string BuildConnectionString(bool useMasterDb = false)
@@ -587,33 +538,16 @@ namespace Aarohi.SQL
             if (string.IsNullOrWhiteSpace(server))
                 throw new Exception("SQL Server host is empty.");
 
-            bool trustCert = checkBoxTrustServerCertificate.Checked;
+            var config = new SqlConfiguration(
+                server,
+                database,
+                useWindowsAuth,
+                userName,
+                password,
+                checkBoxTrustServerCertificate.Checked,
+                connectTimeout: 30);
 
-            var csBuilder = new SqlConnectionStringBuilder
-            {
-                DataSource = server,
-                Encrypt = true,
-                TrustServerCertificate = trustCert,
-                ConnectTimeout = 30
-            };
-
-            csBuilder.InitialCatalog = useMasterDb ? "master" : (string.IsNullOrWhiteSpace(database) ? "master" : database);
-
-            if (useWindowsAuth)
-            {
-                csBuilder.IntegratedSecurity = true;
-            }
-            else
-            {
-                if (string.IsNullOrWhiteSpace(userName))
-                    throw new Exception("SQL user name is empty.");
-
-                csBuilder.IntegratedSecurity = false;
-                csBuilder.UserID = userName;
-                csBuilder.Password = password;
-            }
-
-            return csBuilder.ConnectionString;
+            return SqlConfigService.BuildConnectionString(config, useMasterDb);
         }
 
         private void ButtonSave_Click(object sender, EventArgs e)
@@ -668,8 +602,8 @@ namespace Aarohi.SQL
 
                 SavedConnectionString = currentConnectionString;
 
-                //this.DialogResult = DialogResult.OK;
                 isClosedFromSave = true;
+                this.DialogResult = DialogResult.OK;
                 this.Close();
             }
             catch (Exception ex)
@@ -786,65 +720,12 @@ namespace Aarohi.SQL
         }
 
 
-        private void LoadTrustServerCertificateSetting()
-        {
-            using var key = Registry.CurrentUser.CreateSubKey(_regPath)
-                ?? throw new InvalidOperationException(
-                    "Unable to open SQL settings Registry key.");
-
-            object? value = key.GetValue("TrustServerCertificate");
-
-            if (value == null)
-            {
-                key.SetValue(
-                    "TrustServerCertificate",
-                    "0",
-                    RegistryValueKind.String);
-
-                value = "0";
-            }
-
-            _isLoadingTrustServerCertificate = true;
-
-            try
-            {
-                checkBoxTrustServerCertificate.Checked =
-                    value.ToString() == "1";
-            }
-            finally
-            {
-                _isLoadingTrustServerCertificate = false;
-            }
-        }
-
         private void checkBoxTrustServerCertificate_CheckedChanged(object sender, EventArgs e)
         {
             if (_isLoadingTrustServerCertificate)
                 return;
 
-            try
-            {
-                using var key = Registry.CurrentUser.CreateSubKey(_regPath)
-                    ?? throw new InvalidOperationException("Unable to open SQL settings Registry key.");
-
-                string value = checkBoxTrustServerCertificate.Checked ? "1" : "0";
-
-                key.SetValue(
-                    "TrustServerCertificate",
-                    value,
-                    RegistryValueKind.String);
-
-                _lastDatabaseLoadKey = "";
-            }
-            catch (Exception ex)
-            {
-                MessageBox.Show(
-                    "Failed to save Trust Server Certificate setting:\n" +
-                    ex.Message,
-                    "Registry Error",
-                    MessageBoxButtons.OK,
-                    MessageBoxIcon.Error);
-            }
+            _lastDatabaseLoadKey = "";
         }
 
 

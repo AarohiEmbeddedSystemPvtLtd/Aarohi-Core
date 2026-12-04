@@ -15,6 +15,11 @@ namespace Aarohi.SQL
     {
         public string SQL_STRING { get; private set; }
 
+        public static bool TryGetConnectionString(string appName, out string? connectionString)
+        {
+            return SqlConfigService.TryGetConnectionString(appName, out connectionString, out _);
+        }
+
         private readonly string _appName;
         private readonly string _regPath;
 
@@ -217,6 +222,7 @@ namespace Aarohi.SQL
             key.SetValue("AuthMode", "Windows");
             key.SetValue("UserName", "");
             key.SetValue("Password", "");
+            key.SetValue("TrustServerCertificate", "1", RegistryValueKind.String);
         }
 
         private static bool TryBuildConnectionStringFromRegistry(
@@ -239,6 +245,7 @@ namespace Aarohi.SQL
             string authMode = key.GetValue("AuthMode", "Windows") as string ?? "Windows";
             string userName = key.GetValue("UserName", "") as string ?? "";
             string password = key.GetValue("Password", "") as string ?? "";
+            string trustCertVal = key.GetValue("TrustServerCertificate", "0") as string ?? "0";
 
             if (string.IsNullOrWhiteSpace(server) || string.IsNullOrWhiteSpace(database))
             {
@@ -248,56 +255,39 @@ namespace Aarohi.SQL
 
             bool useWindowsAuth = authMode.Equals("Windows", StringComparison.OrdinalIgnoreCase);
 
-            bool isLocal = string.IsNullOrWhiteSpace(server) ||
-               string.Equals(server, "localhost", StringComparison.OrdinalIgnoreCase) ||
-               string.Equals(server, "127.0.0.1", StringComparison.OrdinalIgnoreCase) ||
-               server.StartsWith(".\\", StringComparison.OrdinalIgnoreCase) ||
-               server.StartsWith("(local)", StringComparison.OrdinalIgnoreCase);
-
-            // Validate certificates for remote SQL Server unless explicitly configured or running locally
-            bool trustCert = isLocal || (key.GetValue("TrustServerCertificate", "0") as string == "1");
-
-            var csBuilder = new SqlConnectionStringBuilder
+            string decryptedPassword = password;
+            if (!string.IsNullOrEmpty(password))
             {
-                DataSource = server,
-                InitialCatalog = database,
-                Encrypt = true,
-                TrustServerCertificate = trustCert,
-                ConnectTimeout = 3
-            };
-
-            if (useWindowsAuth)
-            {
-                csBuilder.IntegratedSecurity = true;
-            }
-            else
-            {
-                if (string.IsNullOrWhiteSpace(userName))
+                try
                 {
-                    error = "User name for SQL authentication is missing.";
-                    return false;
+                    string decrypted = RegistryHelper.Decrypt(password);
+                    decryptedPassword = string.IsNullOrEmpty(decrypted) ? password : decrypted;
                 }
-
-                string decryptedPassword = password;
-                if (!string.IsNullOrEmpty(password))
+                catch
                 {
-                    try
-                    {
-                        string decrypted = RegistryHelper.Decrypt(password);
-                        decryptedPassword = string.IsNullOrEmpty(decrypted) ? password : decrypted;
-                    }
-                    catch
-                    {
-                        decryptedPassword = password;
-                    }
+                    decryptedPassword = password;
                 }
-                csBuilder.IntegratedSecurity = false;
-                csBuilder.UserID = userName;
-                csBuilder.Password = decryptedPassword ?? string.Empty;
             }
 
-            connectionString = csBuilder.ConnectionString;
-            return true;
+            var config = new SqlConfiguration(
+                server,
+                database,
+                useWindowsAuth,
+                userName,
+                decryptedPassword,
+                trustCertVal == "1",
+                connectTimeout: 3);
+
+            try
+            {
+                connectionString = SqlConfigService.BuildConnectionString(config);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                return false;
+            }
         }
 
         private static bool TryTestSqlConnection(string connectionString, out string error)
@@ -395,15 +385,7 @@ namespace Aarohi.SQL
 
         private static string NormalizeAppName(string appName)
         {
-            if (string.IsNullOrWhiteSpace(appName))
-                return "DefaultApp";
-
-            // Avoid registry path breaking chars
-            foreach (char c in System.IO.Path.GetInvalidFileNameChars())
-                appName = appName.Replace(c.ToString(), "");
-
-            appName = appName.Replace("\\", "").Replace("/", "").Trim();
-            return appName.Length == 0 ? "DefaultApp" : appName;
+            return SqlConfigService.NormalizeAppName(appName);
         }
 
         private static bool RestoreDatabaseSilently(string appName, string bakFilePath, out string connString, out string error)
