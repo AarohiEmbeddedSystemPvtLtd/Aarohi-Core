@@ -112,6 +112,17 @@ namespace AarohiWpfControls.Controls.TextBox
         public string? DefaultUnit { get; set; }
         public string? ParameterName { get; set; }
         public string NumberFormat { get; set; } = "0.###";
+        public bool UseHighPrecisionConversion { get; set; } = true;
+        public string? CurrentUnit => SelectedItem;
+        public int LeftMaxLength
+        {
+            get => txtLeft.MaxLength;
+            set => txtLeft.MaxLength = value;
+        }
+
+        // Canonical value in DefaultUnit to avoid rounding drift across unit switches
+        private double? _canonicalDefaultValue;
+        private bool _updatingFromCode;
 
         // State
         private bool _suppressTextChanged;
@@ -138,6 +149,12 @@ namespace AarohiWpfControls.Controls.TextBox
             txtLeft.SetResourceReference(System.Windows.Controls.TextBox.CaretBrushProperty, "AppBrush.Primary");
             cmbRight.SetResourceReference(ComboBox.BackgroundProperty, "PanelBgBrush");
             cmbRight.SetResourceReference(ComboBox.ForegroundProperty, "TextBrush");
+            DataObject.AddPastingHandler(txtLeft, TxtLeft_Pasting);
+            txtLeft.GotKeyboardFocus += (_, _) =>
+            {
+                if (!txtLeft.IsReadOnly)
+                    txtLeft.SelectAll();
+            };
 
             MouseEnter += (_, _) => UpdateChromeState();
             MouseLeave += (_, _) => UpdateChromeState();
@@ -151,6 +168,8 @@ namespace AarohiWpfControls.Controls.TextBox
         private static void OnLeftTextChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
         {
             var ctrl = (ExtendedTextBox)d;
+            if (!ctrl._updatingFromCode && !ctrl._autoConverting)
+                ctrl._canonicalDefaultValue = null;
             ctrl._suppressTextChanged = true;
             ctrl.txtLeft.Text = (string)e.NewValue ?? string.Empty;
             ctrl._suppressTextChanged = false;
@@ -294,6 +313,8 @@ namespace AarohiWpfControls.Controls.TextBox
         private void TxtLeft_TextChanged(object sender, System.Windows.Controls.TextChangedEventArgs e)
         {
             if (_suppressTextChanged) return;
+            if (!_updatingFromCode && !_autoConverting)
+                _canonicalDefaultValue = null;
             LeftText = txtLeft.Text; // Sync DP
             LeftTextChanged?.Invoke(this, EventArgs.Empty);
             ValuePairChanged?.Invoke(this, EventArgs.Empty);
@@ -301,22 +322,50 @@ namespace AarohiWpfControls.Controls.TextBox
 
         private void TxtLeft_PreviewTextInput(object sender, TextCompositionEventArgs e)
         {
-            if (!LeftNumericOnly) return;
+            if (!LeftNumericOnly || string.IsNullOrEmpty(e.Text)) return;
 
+            char ch = e.Text[0];
             char dec = CultureInfo.CurrentCulture.NumberFormat.NumberDecimalSeparator[0];
-            bool isDigit = char.IsDigit(e.Text, 0);
-            bool isDecimal = LeftAllowDecimal && (e.Text == "." || e.Text == dec.ToString());
+            bool isDigit = char.IsDigit(ch);
+            bool isSign = ch == '-' && txtLeft.SelectionStart == 0 && !txtLeft.Text.Contains('-');
+            bool isDecimal = LeftAllowDecimal && (ch == '.' || ch == dec);
 
-            if (!isDigit && !isDecimal)
+            if (!isDigit && !isSign && !isDecimal)
             {
                 e.Handled = true;
                 return;
             }
 
-            if (isDecimal && txtLeft.Text.Contains(dec))
+            if (isDecimal && (txtLeft.Text.Contains('.') || txtLeft.Text.Contains(dec)))
             {
                 e.Handled = true;
             }
+        }
+
+        private void TxtLeft_Pasting(object sender, DataObjectPastingEventArgs e)
+        {
+            if (!LeftNumericOnly) return;
+
+            if (!e.DataObject.GetDataPresent(DataFormats.Text))
+            {
+                e.CancelCommand();
+                return;
+            }
+
+            string pasted = (e.DataObject.GetData(DataFormats.Text) as string ?? string.Empty).Trim();
+            if (string.IsNullOrEmpty(pasted))
+            {
+                e.CancelCommand();
+                return;
+            }
+
+            bool valid = LeftAllowDecimal
+                ? double.TryParse(pasted, NumberStyles.Float, CultureInfo.InvariantCulture, out _) ||
+                  double.TryParse(pasted, NumberStyles.Float, CultureInfo.CurrentCulture, out _)
+                : long.TryParse(pasted, NumberStyles.Integer, CultureInfo.InvariantCulture, out _);
+
+            if (!valid)
+                e.CancelCommand();
         }
 
         private void CmbRight_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -363,9 +412,41 @@ namespace AarohiWpfControls.Controls.TextBox
             try
             {
                 _autoConverting = true;
-                var result = UnitConverisonEngine.convert(QuantityName!, oldValue, oldUnit!, newUnit!);
+                double sourceValue = oldValue;
+                string sourceUnit = oldUnit!;
 
-                LeftText = result.value.ToString(NumberFormat, CultureInfo.CurrentCulture);
+                if (UseHighPrecisionConversion &&
+                    _canonicalDefaultValue.HasValue &&
+                    !string.IsNullOrWhiteSpace(DefaultUnit))
+                {
+                    sourceValue = _canonicalDefaultValue.Value;
+                    sourceUnit = DefaultUnit!;
+                }
+                else if (UseHighPrecisionConversion &&
+                    !string.IsNullOrWhiteSpace(DefaultUnit) &&
+                    !string.IsNullOrWhiteSpace(ParameterName))
+                {
+                    _canonicalDefaultValue = string.Equals(oldUnit, DefaultUnit, StringComparison.OrdinalIgnoreCase)
+                        ? oldValue
+                        : UnitConverisonEngine.ConvertValue(ParameterName, oldValue, oldUnit!, DefaultUnit!);
+                }
+
+                double converted = string.Equals(sourceUnit, newUnit, StringComparison.OrdinalIgnoreCase)
+                    ? sourceValue
+                    : (!string.IsNullOrWhiteSpace(ParameterName)
+                        ? UnitConverisonEngine.ConvertValue(ParameterName, sourceValue, sourceUnit, newUnit!)
+                        : UnitConverisonEngine.convert(QuantityName!, sourceValue, sourceUnit, newUnit!).value);
+
+                string fmt = string.IsNullOrWhiteSpace(NumberFormat) ? "0.##########" : NumberFormat;
+                _updatingFromCode = true;
+                try
+                {
+                    LeftText = converted.ToString(fmt, CultureInfo.InvariantCulture);
+                }
+                finally
+                {
+                    _updatingFromCode = false;
+                }
                 return true;
             }
             catch (Exception ex)
@@ -380,6 +461,153 @@ namespace AarohiWpfControls.Controls.TextBox
         }
 
         public bool TryGetCurrentValue(out double value) => TryParseDoubleAnyCulture(LeftText, out value);
+
+        public void SetConversionContext(string? quantityName, string? parameterName, string? defaultUnit)
+        {
+            QuantityName = quantityName;
+            ParameterName = parameterName;
+            DefaultUnit = defaultUnit;
+        }
+
+        public bool SetCurrentUnit(string? unit, bool convertCurrentValue = true)
+        {
+            int idx = FindUnitIndex(unit);
+            if (idx < 0)
+                return false;
+
+            if (cmbRight.SelectedIndex == idx)
+            {
+                _lastGoodSelectedIndex = idx;
+                _previousUnit = SelectedItem;
+                return true;
+            }
+
+            if (convertCurrentValue)
+            {
+                cmbRight.SelectedIndex = idx;
+                return true;
+            }
+
+            _suppressComboChanged = true;
+            try
+            {
+                cmbRight.SelectedIndex = idx;
+                _lastGoodSelectedIndex = idx;
+                _previousUnit = SelectedItem;
+            }
+            finally
+            {
+                _suppressComboChanged = false;
+            }
+
+            return true;
+        }
+
+        public void SetLeftTextRaw(string? value, bool numericMode, bool treatNumericAsDefaultUnit = true)
+        {
+            string text = value?.Trim() ?? string.Empty;
+            if (string.IsNullOrWhiteSpace(text) || !numericMode || !treatNumericAsDefaultUnit)
+            {
+                _canonicalDefaultValue = null;
+                _updatingFromCode = true;
+                try
+                {
+                    LeftText = value ?? string.Empty;
+                }
+                finally
+                {
+                    _updatingFromCode = false;
+                }
+                return;
+            }
+
+            if (!TryParseDoubleAnyCulture(text, out double defaultVal))
+            {
+                _canonicalDefaultValue = null;
+                _updatingFromCode = true;
+                try
+                {
+                    LeftText = text;
+                }
+                finally
+                {
+                    _updatingFromCode = false;
+                }
+                return;
+            }
+
+            _canonicalDefaultValue = defaultVal;
+
+            string fromUnit = DefaultUnit?.Trim() ?? string.Empty;
+            string toUnit = CurrentUnit?.Trim() ?? string.Empty;
+            double displayVal = defaultVal;
+
+            if (!string.IsNullOrWhiteSpace(fromUnit) &&
+                !string.IsNullOrWhiteSpace(toUnit) &&
+                !string.Equals(fromUnit, toUnit, StringComparison.OrdinalIgnoreCase) &&
+                !string.IsNullOrWhiteSpace(ParameterName))
+            {
+                displayVal = UnitConverisonEngine.ConvertValue(ParameterName, defaultVal, fromUnit, toUnit);
+            }
+
+            string fmt = string.IsNullOrWhiteSpace(NumberFormat) ? "0.##########" : NumberFormat;
+            _updatingFromCode = true;
+            try
+            {
+                LeftText = displayVal.ToString(fmt, CultureInfo.InvariantCulture);
+            }
+            finally
+            {
+                _updatingFromCode = false;
+            }
+        }
+
+        public bool TryGetBothValues(
+            out double currentValue,
+            out string currentUnit,
+            out double defaultValue,
+            out string defaultUnit,
+            out string? error)
+        {
+            currentValue = 0;
+            defaultValue = 0;
+            currentUnit = CurrentUnit?.Trim() ?? string.Empty;
+            defaultUnit = DefaultUnit?.Trim() ?? string.Empty;
+            error = null;
+
+            if (!TryGetCurrentValue(out currentValue))
+            {
+                error = "Invalid numeric value.";
+                return false;
+            }
+
+            if (UseHighPrecisionConversion && _canonicalDefaultValue.HasValue)
+            {
+                defaultValue = _canonicalDefaultValue.Value;
+                return true;
+            }
+
+            if (string.IsNullOrWhiteSpace(defaultUnit) ||
+                string.IsNullOrWhiteSpace(currentUnit) ||
+                string.Equals(currentUnit, defaultUnit, StringComparison.OrdinalIgnoreCase))
+            {
+                defaultValue = currentValue;
+                return true;
+            }
+
+            try
+            {
+                defaultValue = !string.IsNullOrWhiteSpace(ParameterName)
+                    ? UnitConverisonEngine.ConvertValue(ParameterName, currentValue, currentUnit, defaultUnit)
+                    : UnitConverisonEngine.convert(QuantityName ?? string.Empty, currentValue, currentUnit, defaultUnit).value;
+                return true;
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                return false;
+            }
+        }
 
         private static bool TryParseDoubleAnyCulture(string? s, out double value)
         {

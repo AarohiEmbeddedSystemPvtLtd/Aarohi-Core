@@ -3,14 +3,14 @@ using AarohiWpfControls.Controls.DropDown;
 using AarohiWpfControls.Controls.TextBox;
 using System;
 using System.Collections.Generic;
+using System.Collections.ObjectModel;
 using System.Globalization;
 using System.Linq;
-using System.Text.RegularExpressions;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
+using System.Windows.Input;
 using System.Windows.Media;
-using static Aarohi.Globals.AGLobals;
 using ExtendedTextBox = AarohiWpfControls.Controls.TextBox.ExtendedTextBox;
 
 namespace AarohiWpfControls.Helper_Classes
@@ -50,13 +50,11 @@ namespace AarohiWpfControls.Helper_Classes
             public InputTypeInfo? TypeInfo;
             public Brush OriginalBackground = Brushes.Transparent;
             public Brush? OriginalChromeBackground;
+            public Brush? OriginalChromeBorderBrush;
             public object? OriginalTag;
 
             public string Parameter = string.Empty;
             public string Unit = string.Empty;
-
-            // Format is intentionally removed from here.
-            // NumberFormat is now resolved from UnitConverisonEngine.
             public string DefaultUnit = string.Empty;
             public string SelectedUnit = string.Empty;
         }
@@ -69,6 +67,13 @@ namespace AarohiWpfControls.Helper_Classes
             private readonly Dictionary<FrameworkElement, FieldMeta> _metaByControl =
                 new Dictionary<FrameworkElement, FieldMeta>();
 
+            private readonly Dictionary<FrameworkElement, string> _errorsByControl =
+                new Dictionary<FrameworkElement, string>();
+
+            private readonly TextChangedEventHandler _comboTextChangedHandler;
+            private readonly DataObjectPastingEventHandler _textBoxPastingHandler;
+            private bool _disposed;
+
             public bool SuppressChange { get; set; }
             public Action<string, string, string>? OnInputChanged { get; set; }
             public IReadOnlyDictionary<string, FrameworkElement> Inputs => _inputs;
@@ -77,23 +82,50 @@ namespace AarohiWpfControls.Helper_Classes
             internal Context(TextInputMode textMode = TextInputMode.ExtendedTextBox)
             {
                 TextMode = textMode;
+                _comboTextChangedHandler = ComboBox_TextChanged;
+                _textBoxPastingHandler = TextBox_Pasting;
             }
+
+            #region Lifetime
 
             public void Dispose()
             {
+                if (_disposed) return;
+                _disposed = true;
+
+                foreach (var ctrl in _metaByControl.Keys.ToList())
+                    DetachHandlers(ctrl);
+
+                _inputs.Clear();
+                _metaByControl.Clear();
+                _errorsByControl.Clear();
             }
 
-            private static string K(string table, string col)
-            {
-                return $"{(table ?? string.Empty).Trim()}::{(col ?? string.Empty).Trim()}";
-            }
+            #endregion
 
-            private bool TryGetMeta(FrameworkElement c, out FieldMeta meta)
+            #region Key / Meta Helpers
+
+            private static string K(string table, string col) =>
+                $"{(table ?? string.Empty).Trim()}::{(col ?? string.Empty).Trim()}";
+
+            private bool TryGetMeta(FrameworkElement? c, out FieldMeta meta)
             {
                 if (c != null && _metaByControl.TryGetValue(c, out meta!))
                     return true;
 
                 meta = null!;
+                return false;
+            }
+
+            public bool TryGetFieldMeta(FrameworkElement ctrl, out FieldMeta? meta)
+            {
+                if (ctrl != null && _metaByControl.TryGetValue(ctrl, out var found))
+                {
+                    meta = found;
+                    return true;
+                }
+
+                meta = null;
                 return false;
             }
 
@@ -104,14 +136,35 @@ namespace AarohiWpfControls.Helper_Classes
                     ExtendedTextBox etb => etb.LeftText?.Trim() ?? string.Empty,
                     GeneratedOptionDropDown gdd => gdd.ValueText,
                     GeneratedOptionComboBox gcb => gcb.ValueText,
-                    ComboBox cb => (cb.SelectedValue?.ToString() ?? cb.Text ?? string.Empty).Trim(),
+                    ComboBox cb => (cb.SelectedValue?.ToString() ?? cb.SelectedItem?.ToString() ?? cb.Text ?? string.Empty).Trim(),
                     TextBox tb => tb.Text?.Trim() ?? string.Empty,
                     CheckBox cbx => cbx.IsChecked?.ToString() ?? "False",
                     _ => string.Empty
                 };
             }
 
-            #region Registration
+            private static string SafeToText(object? value)
+            {
+                if (value == null || value == DBNull.Value)
+                    return string.Empty;
+
+                return Convert.ToString(value, CultureInfo.InvariantCulture) ?? string.Empty;
+            }
+
+            private static int FindComboItemIndex(ComboBox cb, string value)
+            {
+                value = (value ?? string.Empty).Trim();
+                for (int i = 0; i < cb.Items.Count; i++)
+                {
+                    if (string.Equals(cb.Items[i]?.ToString()?.Trim(), value, StringComparison.OrdinalIgnoreCase))
+                        return i;
+                }
+                return -1;
+            }
+
+            #endregion
+
+            #region Registration / Get Controls
 
             public void RegisterExistingControl(
                 string table,
@@ -130,6 +183,9 @@ namespace AarohiWpfControls.Helper_Classes
                     return;
 
                 string key = K(table, col);
+                DetachHandlers(ctrl);
+
+                Border? chrome = FindNamedBorder(ctrl, "ControlChrome");
 
                 var meta = new FieldMeta
                 {
@@ -140,7 +196,9 @@ namespace AarohiWpfControls.Helper_Classes
                         ? BuildTypeInfo(dataType, precision, scale)
                         : null,
                     OriginalBackground = (ctrl as Control)?.Background ?? Brushes.Transparent,
-                    OriginalChromeBackground = FindNamedBorder(ctrl, "ControlChrome")?.Background,
+                    OriginalChromeBackground = chrome?.Background,
+                    OriginalChromeBorderBrush = chrome?.BorderBrush,
+                    OriginalTag = ctrl.Tag,
                     Unit = unit ?? string.Empty,
                     Parameter = parameter ?? string.Empty,
                     DefaultUnit = defaultUnit ?? string.Empty,
@@ -155,94 +213,443 @@ namespace AarohiWpfControls.Helper_Classes
                 if (ctrl is ExtendedTextBox etb)
                 {
                     ConfigureExtendedTextBox(etb, meta);
-
-                    etb.LeftTextChanged += (s, e) =>
-                    {
-                        if (SuppressChange)
-                            return;
-
-                        ValidateControl(etb);
-                        NotifyChanged(etb);
-                    };
-
-                    etb.SelectedIndexChanged += (s, e) =>
-                    {
-                        if (SuppressChange)
-                            return;
-
-                        meta.SelectedUnit = GetSelectedUnitSafe(etb, meta.SelectedUnit);
-                        ApplyEngineNumberFormat(etb, meta);
-
-                        ValidateControl(etb);
-                        NotifyChanged(etb);
-                    };
+                    AttachExtendedTextBoxHandlers(etb);
+                    ValidateControl(etb);
                 }
                 else if (ctrl is GeneratedOptionDropDown gdd)
                 {
-                    gdd.ValueChanged += (s, e) =>
-                    {
-                        if (SuppressChange)
-                            return;
-
-                        ValidateControl(gdd);
-                        NotifyChanged(gdd);
-                    };
+                    AttachGeneratedOptionDropDownHandlers(gdd);
+                    ValidateControl(gdd);
+                }
+                else if (ctrl is GeneratedOptionComboBox gcb)
+                {
+                    AttachComboBoxHandlers(gcb);
+                    ValidateControl(gcb);
                 }
                 else if (ctrl is TextBox tb)
                 {
-                    tb.TextChanged += (s, e) =>
-                    {
-                        if (SuppressChange)
-                            return;
-
-                        ValidateControl(tb);
-                        NotifyChanged(tb);
-                    };
+                    ConfigureTextBoxForType(tb, meta.TypeInfo);
+                    AttachTextBoxHandlers(tb);
+                    ValidateControl(tb);
                 }
                 else if (ctrl is ComboBox cb)
                 {
-                    cb.SelectionChanged += (s, e) =>
-                    {
-                        if (SuppressChange)
-                            return;
-
-                        ValidateControl(cb);
-                        NotifyChanged(cb);
-                    };
-
-                    cb.AddHandler(TextBoxBase.TextChangedEvent, new TextChangedEventHandler((s, e) =>
-                    {
-                        if (SuppressChange)
-                            return;
-
-                        ValidateControl(cb);
-                        NotifyChanged(cb);
-                    }));
+                    AttachComboBoxHandlers(cb);
+                    ValidateControl(cb);
+                }
+                else if (ctrl is CheckBox cbx)
+                {
+                    AttachCheckBoxHandlers(cbx);
+                    ValidateControl(cbx);
                 }
             }
 
+            public bool Unregister(string table, string col)
+            {
+                string key = K(table, col);
+                if (!_inputs.TryGetValue(key, out var ctrl))
+                    return false;
+
+                DetachHandlers(ctrl);
+                _inputs.Remove(key);
+                _metaByControl.Remove(ctrl);
+                _errorsByControl.Remove(ctrl);
+                return true;
+            }
+
+            public int ClearSection(string table)
+            {
+                string prefix = (table ?? string.Empty).Trim() + "::";
+                var keys = _inputs.Keys
+                    .Where(k => k.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                    .ToList();
+
+                foreach (string key in keys)
+                {
+                    if (_inputs.TryGetValue(key, out var ctrl))
+                    {
+                        DetachHandlers(ctrl);
+                        _metaByControl.Remove(ctrl);
+                        _errorsByControl.Remove(ctrl);
+                    }
+                    _inputs.Remove(key);
+                }
+
+                return keys.Count;
+            }
+
+            public FrameworkElement? GetControl(string table, string column) =>
+                _inputs.TryGetValue(K(table, column), out var ctrl) ? ctrl : null;
+
+            public TextBox? GetTextBox(string table, string col) =>
+                GetControl(table, col) as TextBox;
+
+            public ExtendedTextBox? GetExtendedTextBox(string table, string col) =>
+                GetControl(table, col) as ExtendedTextBox;
+
+            public ComboBox? GetComboBox(string table, string col) =>
+                GetControl(table, col) as ComboBox;
+
+            public GeneratedOptionDropDown? GetGeneratedOptionDropDown(string table, string col) =>
+                GetControl(table, col) as GeneratedOptionDropDown;
+
+            public FrameworkElement? GetDropDown(string table, string col)
+            {
+                var c = GetControl(table, col);
+                return c is ComboBox || c is GeneratedOptionDropDown ? c : null;
+            }
+
+            public FrameworkElement? GetTextInput(string table, string col)
+            {
+                var c = GetControl(table, col);
+                return c is TextBox || c is ExtendedTextBox ? c : null;
+            }
+
+            public FrameworkElement? GetDropDownInput(string table, string col)
+            {
+                var c = GetControl(table, col);
+                return c is ComboBox || c is GeneratedOptionDropDown || c is ExtendedTextBox ? c : null;
+            }
+
+            #endregion
+
+            #region Event Wiring
+
+            private void DetachHandlers(FrameworkElement ctrl)
+            {
+                switch (ctrl)
+                {
+                    case ExtendedTextBox etb:
+                        etb.LeftTextChanged -= ExtendedTextBox_LeftTextChanged;
+                        etb.SelectedIndexChanged -= ExtendedTextBox_SelectedIndexChanged;
+                        etb.LostFocus -= ExtendedTextBox_LostFocus;
+                        break;
+
+                    case GeneratedOptionDropDown gdd:
+                        gdd.ValueChanged -= GeneratedOptionDropDown_ValueChanged;
+                        break;
+
+                    case TextBox tb:
+                        tb.GotKeyboardFocus -= TextBox_GotKeyboardFocus;
+                        tb.PreviewMouseLeftButtonDown -= TextBox_PreviewMouseLeftButtonDown;
+                        tb.TextChanged -= TextBox_TextChanged;
+                        tb.LostFocus -= TextBox_LostFocus;
+                        tb.PreviewTextInput -= TextBox_PreviewTextInput_ByType;
+                        DataObject.RemovePastingHandler(tb, _textBoxPastingHandler);
+                        break;
+
+                    case ComboBox cb:
+                        cb.SelectionChanged -= ComboBox_SelectionChanged;
+                        cb.RemoveHandler(TextBoxBase.TextChangedEvent, _comboTextChangedHandler);
+                        break;
+
+                    case CheckBox cbx:
+                        cbx.Checked -= CheckBox_CheckedChanged;
+                        cbx.Unchecked -= CheckBox_CheckedChanged;
+                        break;
+                }
+            }
+
+            private void AttachExtendedTextBoxHandlers(ExtendedTextBox etb)
+            {
+                etb.LeftTextChanged += ExtendedTextBox_LeftTextChanged;
+                etb.SelectedIndexChanged += ExtendedTextBox_SelectedIndexChanged;
+                etb.LostFocus += ExtendedTextBox_LostFocus;
+            }
+
+            private void ExtendedTextBox_LeftTextChanged(object? sender, EventArgs e)
+            {
+                if (SuppressChange || sender is not ExtendedTextBox etb)
+                    return;
+
+                if (TryGetMeta(etb, out var meta))
+                    EnforceMaxLen(etb, meta);
+
+                ValidateControl(etb);
+                NotifyChanged(etb);
+            }
+
+            private void ExtendedTextBox_SelectedIndexChanged(object? sender, EventArgs e)
+            {
+                if (SuppressChange || sender is not ExtendedTextBox etb)
+                    return;
+
+                if (TryGetMeta(etb, out var meta))
+                {
+                    meta.SelectedUnit = etb.CurrentUnit ?? meta.SelectedUnit;
+                    ApplyEngineNumberFormat(etb, meta);
+                }
+
+                ValidateControl(etb);
+                NotifyChanged(etb);
+            }
+
+            private void ExtendedTextBox_LostFocus(object sender, RoutedEventArgs e)
+            {
+                if (sender is ExtendedTextBox etb)
+                    ValidateTypeOnly(etb);
+            }
+
+            private void AttachGeneratedOptionDropDownHandlers(GeneratedOptionDropDown gdd)
+            {
+                gdd.ValueChanged += GeneratedOptionDropDown_ValueChanged;
+            }
+
+            private void GeneratedOptionDropDown_ValueChanged(object? sender, EventArgs e)
+            {
+                if (SuppressChange || sender is not GeneratedOptionDropDown gdd)
+                    return;
+
+                ValidateControl(gdd);
+                NotifyChanged(gdd);
+            }
+
+            private void AttachTextBoxHandlers(TextBox tb)
+            {
+                tb.GotKeyboardFocus += TextBox_GotKeyboardFocus;
+                tb.PreviewMouseLeftButtonDown += TextBox_PreviewMouseLeftButtonDown;
+                tb.TextChanged += TextBox_TextChanged;
+                tb.LostFocus += TextBox_LostFocus;
+            }
+
+            private void TextBox_GotKeyboardFocus(object sender, KeyboardFocusChangedEventArgs e)
+            {
+                if (sender is TextBox tb && !tb.IsReadOnly)
+                    tb.SelectAll();
+            }
+
+            private void TextBox_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+            {
+                if (sender is TextBox tb && !tb.IsReadOnly && !tb.IsKeyboardFocusWithin)
+                {
+                    e.Handled = true;
+                    tb.Focus();
+                }
+            }
+
+            private void TextBox_TextChanged(object sender, TextChangedEventArgs e)
+            {
+                if (SuppressChange || sender is not TextBox tb)
+                    return;
+
+                if (TryGetMeta(tb, out var meta))
+                    EnforceMaxLen(tb, meta);
+
+                ValidateControl(tb);
+                NotifyChanged(tb);
+            }
+
+            private void TextBox_LostFocus(object sender, RoutedEventArgs e)
+            {
+                if (sender is TextBox tb)
+                    ValidateTypeOnly(tb);
+            }
+
+            private void AttachComboBoxHandlers(ComboBox cb)
+            {
+                cb.SelectionChanged += ComboBox_SelectionChanged;
+                cb.AddHandler(TextBoxBase.TextChangedEvent, _comboTextChangedHandler);
+            }
+
+            private void ComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+            {
+                if (SuppressChange || sender is not ComboBox cb)
+                    return;
+
+                ValidateControl(cb);
+                NotifyChanged(cb);
+            }
+
+            private void ComboBox_TextChanged(object sender, TextChangedEventArgs e)
+            {
+                if (SuppressChange || sender is not ComboBox cb)
+                    return;
+
+                ValidateControl(cb);
+                NotifyChanged(cb);
+            }
+
+            private void AttachCheckBoxHandlers(CheckBox cbx)
+            {
+                cbx.Checked += CheckBox_CheckedChanged;
+                cbx.Unchecked += CheckBox_CheckedChanged;
+            }
+
+            private void CheckBox_CheckedChanged(object sender, RoutedEventArgs e)
+            {
+                if (SuppressChange || sender is not CheckBox cbx)
+                    return;
+
+                ValidateControl(cbx);
+                NotifyChanged(cbx);
+            }
+
+            #endregion
+
+            #region Configure by Type
+
             private void ConfigureExtendedTextBox(ExtendedTextBox etb, FieldMeta meta)
             {
-                List<string> units = ResolveUnits(meta.Parameter);
+                List<string> units = WpfInputTypeHelper.ResolveUnits(meta.Unit, meta.Parameter);
 
                 etb.SetUnits(units);
-                etb.Items = new System.Collections.ObjectModel.ObservableCollection<string>(units);
+                etb.Items = new ObservableCollection<string>(units);
 
-                etb.QuantityName = ResolveQuantityName(meta.Column, meta.Parameter);
-                etb.ParameterName = meta.Parameter;
-                etb.DefaultUnit = meta.DefaultUnit;
+                string defaultUnit = string.IsNullOrWhiteSpace(meta.DefaultUnit)
+                    ? units.FirstOrDefault() ?? string.Empty
+                    : meta.DefaultUnit.Trim();
 
-                // Main change:
-                // NumberFormat is not taken from col.Format anymore.
-                // It is resolved from UnitConverisonEngine conversion table.
+                string selectedUnit = string.IsNullOrWhiteSpace(meta.SelectedUnit)
+                    ? defaultUnit
+                    : meta.SelectedUnit.Trim();
+
+                meta.DefaultUnit = defaultUnit;
+                meta.SelectedUnit = selectedUnit;
+
+                etb.SetConversionContext(
+                    WpfInputTypeHelper.ResolveQuantityName(meta.Column, meta.Parameter),
+                    meta.Parameter,
+                    defaultUnit);
+
+                etb.AutoConvertOnUnitChange = true;
+                etb.ShowConversionErrorMessageBox = true;
+                etb.UseHighPrecisionConversion = true;
+
+                if (!string.IsNullOrWhiteSpace(selectedUnit))
+                    etb.SetCurrentUnit(selectedUnit, convertCurrentValue: false);
+
                 ApplyEngineNumberFormat(etb, meta);
+
+                etb.LeftEditable = true;
 
                 if (meta.TypeInfo != null)
                 {
-                    string t = NormalizeType(meta.TypeInfo.BaseType);
-                    etb.LeftNumericOnly = IsIntegerType(t) || IsDecimalType(t);
-                    etb.LeftAllowDecimal = IsDecimalType(t);
+                    string t = WpfInputTypeHelper.NormalizeType(meta.TypeInfo.BaseType);
+                    if (WpfInputTypeHelper.IsIntegerType(t))
+                    {
+                        etb.LeftNumericOnly = true;
+                        etb.LeftAllowDecimal = false;
+                    }
+                    else if (WpfInputTypeHelper.IsDecimalType(t))
+                    {
+                        etb.LeftNumericOnly = true;
+                        etb.LeftAllowDecimal = true;
+                    }
+                    else
+                    {
+                        etb.LeftNumericOnly = false;
+                    }
+
+                    if (WpfInputTypeHelper.IsTextType(t) && meta.TypeInfo.MaxLen.HasValue && meta.TypeInfo.MaxLen.Value > 0)
+                        etb.LeftMaxLength = meta.TypeInfo.MaxLen.Value;
+                    else
+                        etb.LeftMaxLength = 0;
                 }
+                else
+                {
+                    etb.LeftNumericOnly = false;
+                    etb.LeftMaxLength = 0;
+                }
+            }
+
+            private void ConfigureTextBoxForType(TextBox tb, InputTypeInfo? info)
+            {
+                tb.PreviewTextInput -= TextBox_PreviewTextInput_ByType;
+                DataObject.RemovePastingHandler(tb, _textBoxPastingHandler);
+
+                if (info == null)
+                {
+                    tb.MaxLength = 0;
+                    return;
+                }
+
+                string t = WpfInputTypeHelper.NormalizeType(info.BaseType);
+
+                if (WpfInputTypeHelper.IsTextType(t) && info.MaxLen.HasValue && info.MaxLen.Value > 0)
+                    tb.MaxLength = info.MaxLen.Value;
+                else
+                    tb.MaxLength = 0;
+
+                if (WpfInputTypeHelper.IsIntegerType(t) || WpfInputTypeHelper.IsDecimalType(t))
+                {
+                    tb.PreviewTextInput += TextBox_PreviewTextInput_ByType;
+                    DataObject.AddPastingHandler(tb, _textBoxPastingHandler);
+                }
+            }
+
+            private void TextBox_PreviewTextInput_ByType(object sender, TextCompositionEventArgs e)
+            {
+                if (sender is not TextBox tb || !TryGetMeta(tb, out var meta) || meta.TypeInfo == null)
+                    return;
+
+                if (string.IsNullOrEmpty(e.Text))
+                    return;
+
+                char ch = e.Text[0];
+                if (char.IsControl(ch))
+                    return;
+
+                string t = WpfInputTypeHelper.NormalizeType(meta.TypeInfo.BaseType);
+
+                if (WpfInputTypeHelper.IsIntegerType(t))
+                {
+                    if (char.IsDigit(ch))
+                        return;
+
+                    if (ch == '-' && tb.SelectionStart == 0 && !tb.Text.Contains('-'))
+                        return;
+
+                    e.Handled = true;
+                    return;
+                }
+
+                if (WpfInputTypeHelper.IsDecimalType(t))
+                {
+                    if (char.IsDigit(ch))
+                        return;
+
+                    if (ch == '-' && tb.SelectionStart == 0 && !tb.Text.Contains('-'))
+                        return;
+
+                    if (ch == '.')
+                    {
+                        if (tb.Text.Contains('.'))
+                            e.Handled = true;
+                        return;
+                    }
+
+                    e.Handled = true;
+                }
+            }
+
+            private void TextBox_Pasting(object sender, DataObjectPastingEventArgs e)
+            {
+                if (sender is not TextBox tb || !TryGetMeta(tb, out var meta) || meta.TypeInfo == null)
+                    return;
+
+                string t = WpfInputTypeHelper.NormalizeType(meta.TypeInfo.BaseType);
+                if (!WpfInputTypeHelper.IsIntegerType(t) && !WpfInputTypeHelper.IsDecimalType(t))
+                    return;
+
+                if (!e.DataObject.GetDataPresent(DataFormats.Text))
+                {
+                    e.CancelCommand();
+                    return;
+                }
+
+                string pasted = (e.DataObject.GetData(DataFormats.Text) as string ?? string.Empty).Trim();
+                if (string.IsNullOrEmpty(pasted))
+                {
+                    e.CancelCommand();
+                    return;
+                }
+
+                bool valid = WpfInputTypeHelper.IsIntegerType(t)
+                    ? long.TryParse(pasted, NumberStyles.Integer, CultureInfo.InvariantCulture, out _)
+                    : decimal.TryParse(pasted, NumberStyles.Number, CultureInfo.InvariantCulture, out _);
+
+                if (!valid)
+                    e.CancelCommand();
             }
 
             private static void ApplyEngineNumberFormat(ExtendedTextBox etb, FieldMeta meta)
@@ -257,41 +664,6 @@ namespace AarohiWpfControls.Helper_Classes
                     meta.Parameter,
                     fromUnit,
                     toUnit);
-            }
-
-            private static string GetSelectedUnitSafe(ExtendedTextBox etb, string fallback)
-            {
-                if (etb == null)
-                    return fallback ?? string.Empty;
-
-                string[] possiblePropertyNames =
-                {
-                    "SelectedUnit",
-                    "SelectedUnitText",
-                    "SelectedValue",
-                    "SelectedText",
-                    "SelectedItem",
-                    "Unit",
-                    "UnitText",
-                    "RightText",
-                    "ValueUnit"
-                };
-
-                foreach (string propertyName in possiblePropertyNames)
-                {
-                    var prop = etb.GetType().GetProperty(propertyName);
-
-                    if (prop == null)
-                        continue;
-
-                    object? value = prop.GetValue(etb);
-                    string text = Convert.ToString(value)?.Trim() ?? string.Empty;
-
-                    if (!string.IsNullOrWhiteSpace(text))
-                        return text;
-                }
-
-                return fallback ?? string.Empty;
             }
 
             #endregion
@@ -317,22 +689,46 @@ namespace AarohiWpfControls.Helper_Classes
                     return;
                 }
 
-                if (meta.TypeInfo != null)
+                ValidateTypeOnly(ctrl);
+            }
+
+            public void ValidateRequiredLive(FrameworkElement c)
+            {
+                ValidateControl(c);
+            }
+
+            private void ValidateTypeOnly(FrameworkElement ctrl)
+            {
+                if (!TryGetMeta(ctrl, out var meta))
+                    return;
+
+                if (meta.TypeInfo == null)
                 {
-                    string msg;
-                    string t = NormalizeType(meta.TypeInfo.BaseType);
+                    ClearInvalid(ctrl);
+                    return;
+                }
 
-                    if (IsIntegerType(t) && !TryValidateInteger(raw, t, out msg))
-                    {
-                        MarkInvalid(ctrl, msg);
-                        return;
-                    }
+                string raw = GetControlValueText(ctrl);
+                if (string.IsNullOrWhiteSpace(raw))
+                {
+                    if (meta.Required)
+                        MarkInvalid(ctrl, "Required");
+                    else
+                        ClearInvalid(ctrl);
 
-                    if (IsDecimalType(t) && !TryValidateDecimal(raw, meta.TypeInfo, out msg))
-                    {
-                        MarkInvalid(ctrl, msg);
-                        return;
-                    }
+                    return;
+                }
+
+                if (!WpfInputTypeHelper.ValidateValueForType(
+                    raw,
+                    meta.TypeInfo.BaseType,
+                    meta.TypeInfo.MaxLen,
+                    meta.TypeInfo.Precision,
+                    meta.TypeInfo.Scale,
+                    out string msg))
+                {
+                    MarkInvalid(ctrl, msg);
+                    return;
                 }
 
                 ClearInvalid(ctrl);
@@ -340,12 +736,18 @@ namespace AarohiWpfControls.Helper_Classes
 
             private void MarkInvalid(FrameworkElement c, string msg)
             {
+                if (!TryGetMeta(c, out _))
+                    return;
+
+                string errorMsg = string.IsNullOrWhiteSpace(msg) ? "Invalid" : msg;
+                _errorsByControl[c] = errorMsg;
+
                 Border? chrome = FindNamedBorder(c, "ControlChrome");
                 if (chrome != null)
                 {
                     chrome.Background = Brushes.MistyRose;
                     chrome.BorderBrush = Brushes.IndianRed;
-                    c.ToolTip = msg;
+                    c.ToolTip = errorMsg;
                     return;
                 }
 
@@ -353,7 +755,7 @@ namespace AarohiWpfControls.Helper_Classes
                 {
                     ctrl.Background = Brushes.MistyRose;
                     ctrl.BorderBrush = Brushes.IndianRed;
-                    ctrl.ToolTip = msg;
+                    ctrl.ToolTip = errorMsg;
                 }
             }
 
@@ -362,19 +764,21 @@ namespace AarohiWpfControls.Helper_Classes
                 if (!TryGetMeta(c, out var meta))
                     return;
 
+                _errorsByControl.Remove(c);
+
                 Border? chrome = FindNamedBorder(c, "ControlChrome");
                 if (chrome != null)
                 {
                     if (meta.OriginalChromeBackground != null)
-                    {
                         chrome.Background = meta.OriginalChromeBackground;
-                    }
                     else
-                    {
                         chrome.SetResourceReference(Border.BackgroundProperty, "PanelBgBrush");
-                    }
 
-                    chrome.SetResourceReference(Border.BorderBrushProperty, "AppBrush.Border");
+                    if (meta.OriginalChromeBorderBrush != null)
+                        chrome.BorderBrush = meta.OriginalChromeBorderBrush;
+                    else
+                        chrome.SetResourceReference(Border.BorderBrushProperty, "AppBrush.Border");
+
                     c.ToolTip = null;
                     return;
                 }
@@ -396,11 +800,9 @@ namespace AarohiWpfControls.Helper_Classes
                     return border;
 
                 int childCount = VisualTreeHelper.GetChildrenCount(root);
-
                 for (int i = 0; i < childCount; i++)
                 {
                     Border? match = FindNamedBorder(VisualTreeHelper.GetChild(root, i), name);
-
                     if (match != null)
                         return match;
                 }
@@ -420,17 +822,483 @@ namespace AarohiWpfControls.Helper_Classes
 
                 foreach (FrameworkElement ctrl in _inputs.Values)
                 {
+                    if (ctrl == null) continue;
                     ValidateControl(ctrl);
-
-                    if (TryGetMeta(ctrl, out var meta) &&
-                        meta.Required &&
-                        string.IsNullOrWhiteSpace(GetControlValueText(ctrl)))
-                    {
+                    if (_errorsByControl.ContainsKey(ctrl))
                         ok = false;
-                    }
                 }
 
                 return ok;
+            }
+
+            public IReadOnlyList<(string Table, string Column, string Error)> GetValidationErrors()
+            {
+                var errors = new List<(string Table, string Column, string Error)>();
+                foreach (var kv in _errorsByControl)
+                {
+                    if (TryGetMeta(kv.Key, out var meta))
+                        errors.Add((meta.Table, meta.Column, kv.Value));
+                }
+                return errors;
+            }
+
+            public bool ValidateAll(out List<(string Table, string Column, string Error)> errors)
+            {
+                bool ok = ValidateAllRequired();
+                errors = GetValidationErrors().ToList();
+                return ok;
+            }
+
+            #endregion
+
+            #region Rule Firing
+
+            public bool FireRule(string table, string col)
+            {
+                if (OnInputChanged == null) return false;
+
+                if (!_inputs.TryGetValue(K(table, col), out var c) || c == null)
+                    return false;
+
+                bool prev = SuppressChange;
+                try
+                {
+                    SuppressChange = false;
+                    NotifyChanged(c);
+                    return true;
+                }
+                finally
+                {
+                    SuppressChange = prev;
+                }
+            }
+
+            public void FireRulesInOrder(string table, params IEnumerable<string>[] candidateLists)
+            {
+                if (candidateLists == null || candidateLists.Length == 0) return;
+
+                foreach (var list in candidateLists)
+                {
+                    if (list == null) continue;
+
+                    foreach (var col in list)
+                    {
+                        if (string.IsNullOrWhiteSpace(col)) continue;
+
+                        if (_inputs.ContainsKey(K(table, col)))
+                        {
+                            FireRule(table, col);
+                            break;
+                        }
+                    }
+                }
+            }
+
+            public void FireRulesForAllFilled(string table, bool onlyFilled = true)
+            {
+                if (OnInputChanged == null) return;
+
+                string prefix = (table ?? string.Empty).Trim() + "::";
+                bool prev = SuppressChange;
+                try
+                {
+                    SuppressChange = false;
+
+                    foreach (var kv in _inputs)
+                    {
+                        if (!kv.Key.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                            continue;
+
+                        var ctrl = kv.Value;
+                        if (ctrl == null) continue;
+
+                        string val = GetControlValueText(ctrl);
+                        if (onlyFilled && string.IsNullOrWhiteSpace(val))
+                            continue;
+
+                        NotifyChanged(ctrl);
+                    }
+                }
+                finally
+                {
+                    SuppressChange = prev;
+                }
+            }
+
+            #endregion
+
+            #region Get / Set Values
+
+            public object GetValueObject(string table, string col)
+            {
+                if (!_inputs.TryGetValue(K(table, col), out var c) || c == null)
+                    return DBNull.Value;
+
+                if (!TryGetMeta(c, out var meta) || meta.TypeInfo == null)
+                {
+                    string plainRaw = GetControlValueText(c);
+                    return string.IsNullOrWhiteSpace(plainRaw) ? DBNull.Value : plainRaw;
+                }
+
+                string t = WpfInputTypeHelper.NormalizeType(meta.TypeInfo.BaseType);
+                string raw = GetControlValueText(c);
+
+                if (string.IsNullOrWhiteSpace(raw))
+                    return DBNull.Value;
+
+                if (c is ExtendedTextBox etb && WpfInputTypeHelper.IsNumericType(t))
+                {
+                    bool hasUnitContext =
+                        !string.IsNullOrWhiteSpace(etb.QuantityName) &&
+                        !string.IsNullOrWhiteSpace(etb.DefaultUnit) &&
+                        !string.IsNullOrWhiteSpace(etb.CurrentUnit);
+
+                    if (hasUnitContext && etb.TryGetBothValues(
+                            out _,
+                            out _,
+                            out double defaultValue,
+                            out _,
+                            out _))
+                    {
+                        raw = defaultValue.ToString(CultureInfo.InvariantCulture);
+                    }
+                    else
+                    {
+                        raw = GetControlValueText(c);
+                    }
+                }
+
+                return WpfInputTypeHelper.ConvertToSqlObject(raw, meta.TypeInfo.BaseType, meta.TypeInfo.Scale);
+            }
+
+            public bool SetTextBoxValue(string table, string col, string? value, bool triggerRules)
+            {
+                var ctrl = GetTextInput(table, col);
+                if (ctrl == null) return false;
+
+                string newVal = value ?? string.Empty;
+
+                bool prev = SuppressChange;
+                SuppressChange = true;
+                try
+                {
+                    switch (ctrl)
+                    {
+                        case ExtendedTextBox etb:
+                            bool numericMode = false;
+                            if (TryGetMeta(etb, out var m) && m.TypeInfo != null)
+                            {
+                                string sqlType = WpfInputTypeHelper.NormalizeType(m.TypeInfo.BaseType);
+                                numericMode = WpfInputTypeHelper.IsNumericType(sqlType);
+                            }
+
+                            etb.SetLeftTextRaw(newVal, numericMode: numericMode, treatNumericAsDefaultUnit: true);
+                            break;
+
+                        case TextBox tb:
+                            tb.Text = newVal;
+                            tb.SelectionStart = tb.Text.Length;
+                            break;
+
+                        default:
+                            return false;
+                    }
+                }
+                finally
+                {
+                    SuppressChange = prev;
+                }
+
+                if (TryGetMeta(ctrl, out var meta))
+                {
+                    if (ctrl is ExtendedTextBox x1) EnforceMaxLen(x1, meta);
+                    if (ctrl is TextBox x2) EnforceMaxLen(x2, meta);
+                }
+
+                ValidateControl(ctrl);
+                if (triggerRules) NotifyChanged(ctrl);
+                return true;
+            }
+
+            public bool SetComboValue(string table, string col, string? value, bool triggerRules)
+            {
+                var ctrl = GetDropDownInput(table, col);
+                if (ctrl == null) return false;
+
+                string newVal = (value ?? string.Empty).Trim();
+
+                bool prev = SuppressChange;
+                SuppressChange = true;
+                try
+                {
+                    switch (ctrl)
+                    {
+                        case GeneratedOptionComboBox gcb:
+                            gcb.SetInitialValue(newVal);
+                            break;
+
+                        case ComboBox cb:
+                            int idx = FindComboItemIndex(cb, newVal);
+                            if (idx >= 0)
+                                cb.SelectedIndex = idx;
+                            else if (cb.IsEditable)
+                                cb.Text = newVal;
+                            else
+                                cb.SelectedIndex = -1;
+                            break;
+
+                        case GeneratedOptionDropDown gdd:
+                            gdd.SetInitialValue(newVal);
+                            break;
+
+                        case ExtendedTextBox etb:
+                            if (!etb.SetCurrentUnit(newVal, convertCurrentValue: true))
+                                return false;
+                            if (TryGetMeta(etb, out var meta))
+                            {
+                                meta.SelectedUnit = etb.CurrentUnit ?? newVal;
+                                ApplyEngineNumberFormat(etb, meta);
+                            }
+                            break;
+
+                        default:
+                            return false;
+                    }
+                }
+                finally
+                {
+                    SuppressChange = prev;
+                }
+
+                ValidateControl(ctrl);
+                if (triggerRules) NotifyChanged(ctrl);
+                return true;
+            }
+
+            public object? GetAnyValue(string table, string col)
+            {
+                var ctrl = GetControl(table, col);
+                if (ctrl == null)
+                    return null;
+
+                return ctrl switch
+                {
+                    ExtendedTextBox etb => etb.LeftText ?? string.Empty,
+                    TextBox tb => tb.Text ?? string.Empty,
+                    GeneratedOptionDropDown gdd => gdd.ValueText,
+                    GeneratedOptionComboBox gcb => gcb.ValueText,
+                    ComboBox cb => cb.SelectedValue ?? cb.SelectedItem?.ToString() ?? cb.Text ?? string.Empty,
+                    CheckBox cbx => cbx.IsChecked ?? false,
+                    _ => GetControlValueText(ctrl)
+                };
+            }
+
+            public bool SetAnyValue(string table, string col, object? value, bool triggerRules = false)
+            {
+                string s = SafeToText(value);
+                var ctrl = GetControl(table, col);
+                if (ctrl == null)
+                    return false;
+
+                if (ctrl is ComboBox || ctrl is GeneratedOptionDropDown)
+                    return SetComboValue(table, col, s, triggerRules);
+
+                if (ctrl is TextBox || ctrl is ExtendedTextBox)
+                    return SetTextBoxValue(table, col, s, triggerRules);
+
+                return SetValue(table, col, value, validate: true, notify: triggerRules);
+            }
+
+            public string GetValue(string table, string column)
+            {
+                string key = K(table, column);
+
+                if (_inputs.TryGetValue(key, out FrameworkElement? ctrl) && ctrl != null)
+                    return GetValueTextInDefaultUnit(ctrl);
+
+                return string.Empty;
+            }
+
+            public bool TryGetValue(string table, string column, out string value)
+            {
+                value = string.Empty;
+                string key = K(table, column);
+
+                if (!_inputs.TryGetValue(key, out FrameworkElement? ctrl) || ctrl == null)
+                    return false;
+
+                value = GetValueTextInDefaultUnit(ctrl);
+                return true;
+            }
+
+            public Dictionary<string, string> GetAllValues()
+            {
+                var values = new Dictionary<string, string>();
+
+                foreach (var item in _inputs)
+                {
+                    FrameworkElement ctrl = item.Value;
+                    if (TryGetMeta(ctrl, out FieldMeta meta))
+                        values[$"{meta.Table}.{meta.Column}"] = GetValueTextInDefaultUnit(ctrl);
+                    else
+                        values[item.Key] = GetValueTextInDefaultUnit(ctrl);
+                }
+
+                return values;
+            }
+
+            public bool SetValue(
+                string table,
+                string column,
+                object? value,
+                bool validate = true,
+                bool notify = true)
+            {
+                string key = K(table, column);
+
+                if (!_inputs.TryGetValue(key, out FrameworkElement? ctrl) || ctrl == null)
+                    return false;
+
+                bool oldSuppress = SuppressChange;
+                try
+                {
+                    SuppressChange = true;
+                    TryGetMeta(ctrl, out FieldMeta? meta);
+
+                    SetControlValueText(ctrl, value, meta);
+
+                    if (meta != null)
+                    {
+                        if (ctrl is ExtendedTextBox etb) EnforceMaxLen(etb, meta);
+                        else if (ctrl is TextBox tb) EnforceMaxLen(tb, meta);
+                    }
+
+                    if (validate)
+                        ValidateControl(ctrl);
+
+                    if (notify)
+                        NotifyChanged(ctrl);
+
+                    return true;
+                }
+                finally
+                {
+                    SuppressChange = oldSuppress;
+                }
+            }
+
+            private static void SetControlValueText(
+                FrameworkElement ctrl,
+                object? value,
+                FieldMeta? meta = null)
+            {
+                string text = SafeToText(value);
+
+                switch (ctrl)
+                {
+                    case ExtendedTextBox etb:
+                        bool numericMode = meta?.TypeInfo != null &&
+                            WpfInputTypeHelper.IsNumericType(WpfInputTypeHelper.NormalizeType(meta.TypeInfo.BaseType));
+                        etb.SetLeftTextRaw(text, numericMode: numericMode, treatNumericAsDefaultUnit: true);
+                        break;
+
+                    case TextBox tb:
+                        tb.Text = text;
+                        break;
+
+                    case GeneratedOptionComboBox gcb:
+                        gcb.SetInitialValue(text);
+                        break;
+
+                    case ComboBox cb:
+                        SetComboBoxValue(cb, text);
+                        break;
+
+                    case CheckBox cbx:
+                        cbx.IsChecked = WpfInputTypeHelper.TryParseBit(text, out bool b) && b;
+                        break;
+
+                    case GeneratedOptionDropDown gdd:
+                        gdd.SetInitialValue(text);
+                        break;
+                }
+            }
+
+            private string GetValueTextInDefaultUnit(FrameworkElement ctrl)
+            {
+                string displayedText = GetControlValueText(ctrl);
+
+                if (ctrl is not ExtendedTextBox etb ||
+                    !TryGetMeta(ctrl, out FieldMeta meta) ||
+                    string.IsNullOrWhiteSpace(displayedText))
+                {
+                    return displayedText;
+                }
+
+                if (etb.TryGetBothValues(out _, out _, out double defaultValue, out _, out _))
+                    return defaultValue.ToString("0.##########", CultureInfo.InvariantCulture);
+
+                return displayedText;
+            }
+
+            private static void SetComboBoxValue(ComboBox cb, string text)
+            {
+                if (cb == null)
+                    return;
+
+                int idx = FindComboItemIndex(cb, text);
+                if (idx >= 0)
+                {
+                    cb.SelectedIndex = idx;
+                    return;
+                }
+
+                cb.Text = text;
+            }
+
+            #endregion
+
+            #region Max Length
+
+            private void EnforceMaxLen(ExtendedTextBox etb, FieldMeta meta)
+            {
+                int? max = meta.TypeInfo?.MaxLen;
+                if (!max.HasValue || max.Value <= 0) return;
+
+                string t = etb.LeftText ?? string.Empty;
+                if (t.Length <= max.Value) return;
+
+                bool prev = SuppressChange;
+                SuppressChange = true;
+                try
+                {
+                    etb.LeftText = t.Substring(0, max.Value);
+                }
+                finally
+                {
+                    SuppressChange = prev;
+                }
+            }
+
+            private void EnforceMaxLen(TextBox tb, FieldMeta meta)
+            {
+                int? max = meta.TypeInfo?.MaxLen;
+                if (!max.HasValue || max.Value <= 0) return;
+
+                string t = tb.Text ?? string.Empty;
+                if (t.Length <= max.Value) return;
+
+                bool prev = SuppressChange;
+                SuppressChange = true;
+                try
+                {
+                    tb.Text = t.Substring(0, max.Value);
+                    tb.SelectionStart = tb.Text.Length;
+                }
+                finally
+                {
+                    SuppressChange = prev;
+                }
             }
 
             #endregion
@@ -480,13 +1348,14 @@ namespace AarohiWpfControls.Helper_Classes
                     }
 
                     string name = string.IsNullOrEmpty(col.DisplayName) ? col.Name : col.DisplayName;
+                    string unit = string.IsNullOrEmpty(col.Unit) ? string.Empty : col.Unit;
                     string parameter = string.IsNullOrEmpty(col.Parameter) ? string.Empty : col.Parameter;
                     string dt = string.IsNullOrWhiteSpace(col.DataType) ? "varchar" : col.DataType;
 
                     int? precision = col.Precision;
                     int? scale = col.Scale;
 
-                    List<string> unitList = ResolveUnits(parameter);
+                    List<string> unitList = WpfInputTypeHelper.ResolveUnits(unit, parameter);
                     string resolvedUnit = string.Join(",", unitList);
 
                     string defaultUnit = string.IsNullOrWhiteSpace(col.DefaultUnit)
@@ -529,7 +1398,7 @@ namespace AarohiWpfControls.Helper_Classes
                 if (brush is SolidColorBrush solidBrush)
                 {
                     var property = typeof(Brushes).GetProperties()
-                        .FirstOrDefault(p => ((SolidColorBrush)p.GetValue(null)).Color == solidBrush.Color);
+                        .FirstOrDefault(p => ((SolidColorBrush)p.GetValue(null)!).Color == solidBrush.Color);
 
                     return property?.Name ?? "Custom Color";
                 }
@@ -606,14 +1475,25 @@ namespace AarohiWpfControls.Helper_Classes
                     cb.SetInitialValue(defaultValue);
 
                     panel.Children.Add(cb);
-                    RegisterExistingControl(table, colName, cb, required);
+                    RegisterExistingControl(
+                        table,
+                        colName,
+                        cb,
+                        required,
+                        dataType: null,
+                        unit: unit,
+                        parameter: parameter,
+                        defaultUnit: defUnit,
+                        selectedUnit: selUnit,
+                        precision: precision,
+                        scale: scale);
                 }
                 else if (TextMode == TextInputMode.TextBox)
                 {
                     TextBox tb = new TextBox
                     {
                         Height = controlHeight,
-                        Text = defaultValue?.ToString() ?? string.Empty,
+                        Text = SafeToText(defaultValue),
                         VerticalContentAlignment = VerticalAlignment.Center,
                         Padding = new Thickness(8, 0, 5, 0),
                         HorizontalAlignment = HorizontalAlignment.Stretch
@@ -639,27 +1519,19 @@ namespace AarohiWpfControls.Helper_Classes
                 }
                 else
                 {
+                    List<string> units = WpfInputTypeHelper.ResolveUnits(unit, parameter);
+                    string actualDefaultUnit = string.IsNullOrWhiteSpace(defUnit)
+                        ? units.FirstOrDefault() ?? string.Empty
+                        : defUnit.Trim();
+                    string actualSelectedUnit = string.IsNullOrWhiteSpace(selUnit)
+                        ? actualDefaultUnit
+                        : selUnit.Trim();
+
                     ExtendedTextBox etb = new ExtendedTextBox
                     {
                         Height = controlHeight,
                         HorizontalAlignment = HorizontalAlignment.Stretch
                     };
-
-                    List<string> units = ResolveUnits(parameter);
-
-                    etb.SetUnits(units);
-                    etb.Items = new System.Collections.ObjectModel.ObservableCollection<string>(units);
-                    etb.QuantityName = ResolveQuantityName(colName, parameter);
-                    etb.ParameterName = parameter;
-                    etb.DefaultUnit = defUnit;
-
-                    // Format comes from UnitConverisonEngine.
-                    etb.NumberFormat = UnitConverisonEngine.GetNumberFormat(
-                        parameter,
-                        defUnit,
-                        string.IsNullOrWhiteSpace(selUnit) ? defUnit : selUnit);
-
-                    etb.LeftText = string.Empty;
 
                     panel.Children.Add(etb);
 
@@ -669,10 +1541,10 @@ namespace AarohiWpfControls.Helper_Classes
                         etb,
                         required,
                         dataType,
-                        unit,
+                        string.Join(",", units),
                         parameter,
-                        defUnit,
-                        selUnit,
+                        actualDefaultUnit,
+                        actualSelectedUnit,
                         precision,
                         scale);
 
@@ -682,7 +1554,7 @@ namespace AarohiWpfControls.Helper_Classes
                             table,
                             colName,
                             defaultValue,
-                            validate: false,
+                            validate: true,
                             notify: false);
                     }
                 }
@@ -692,400 +1564,78 @@ namespace AarohiWpfControls.Helper_Classes
 
             #endregion
 
-            #region Shared Logic
+            #region Last Used Unit Save
 
-            private static InputTypeInfo BuildTypeInfo(string? dt, int? p, int? s)
+            public int SaveLastUsedUnits(DynamicClass dc, string? onlyTable = null)
             {
-                if (string.IsNullOrWhiteSpace(dt))
-                    return null!;
+                if (dc == null)
+                    throw new ArgumentNullException(nameof(dc));
 
-                var info = ParseSqlType(dt);
-                info.Precision = p;
-                info.Scale = s;
+                int updatedCount = 0;
+                string targetTable = string.IsNullOrWhiteSpace(onlyTable) ? dc.Table : onlyTable;
 
-                return info;
-            }
-
-            private static string NormalizeType(string? t)
-            {
-                return (t ?? "varchar").Trim().ToLowerInvariant();
-            }
-
-            private static bool IsIntegerType(string t)
-            {
-                return t == "int" ||
-                       t == "bigint" ||
-                       t == "smallint" ||
-                       t == "tinyint";
-            }
-
-            private static bool IsDecimalType(string t)
-            {
-                return t == "decimal" ||
-                       t == "numeric" ||
-                       t == "float" ||
-                       t == "real" ||
-                       t == "money";
-            }
-
-            private static List<string> ResolveUnits(string? parameter)
-            {
-                if (string.IsNullOrWhiteSpace(parameter))
-                    return new List<string>();
-
-                return UnitConverisonEngine.GetUnitsFromParameter(parameter);
-            }
-
-            private static string ResolveQuantityName(string col, string? param)
-            {
-                return !string.IsNullOrWhiteSpace(param) ? param : col;
-            }
-
-            private static InputTypeInfo ParseSqlType(string dataType)
-            {
-                string dt = NormalizeType(dataType);
-
-                var mText = Regex.Match(
-                    dt,
-                    @"^(n?varchar|n?char)\s*\(\s*(\d+)\s*\)$",
-                    RegexOptions.IgnoreCase);
-
-                if (mText.Success)
+                foreach (var kv in _metaByControl)
                 {
-                    return new InputTypeInfo
-                    {
-                        BaseType = mText.Groups[1].Value,
-                        MaxLen = int.Parse(mText.Groups[2].Value)
-                    };
+                    if (kv.Key is not ExtendedTextBox etb)
+                        continue;
+
+                    FieldMeta meta = kv.Value;
+                    if (meta == null)
+                        continue;
+
+                    if (string.IsNullOrWhiteSpace(meta.Column) || string.IsNullOrWhiteSpace(meta.Table))
+                        continue;
+
+                    if (!string.Equals(meta.Table, targetTable, StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    string newLastUsedUnit = (etb.CurrentUnit ?? string.Empty).Trim();
+                    if (string.IsNullOrWhiteSpace(newLastUsedUnit))
+                        continue;
+
+                    dc.SetLastUsedUnit(meta.Column, newLastUsedUnit);
+                    updatedCount++;
                 }
+
+                return updatedCount;
+            }
+
+            public bool SaveLastUsedUnit(string table, string col, DynamicClass dc)
+            {
+                if (dc == null)
+                    throw new ArgumentNullException(nameof(dc));
+
+                var ctrl = GetExtendedTextBox(table, col);
+                if (ctrl == null)
+                    return false;
+
+                string newLastUsedUnit = (ctrl.CurrentUnit ?? string.Empty).Trim();
+                if (string.IsNullOrWhiteSpace(newLastUsedUnit))
+                    return false;
+
+                dc.SetLastUsedUnit(col, newLastUsedUnit);
+                return true;
+            }
+
+            #endregion
+
+            #region Type Parsing Helpers
+
+            private static InputTypeInfo? BuildTypeInfo(string? dt, int? p, int? s)
+            {
+                var parsed = WpfInputTypeHelper.BuildTypeInfo(dt, p, s);
+                if (parsed == null)
+                    return null;
 
                 return new InputTypeInfo
                 {
-                    BaseType = dt
+                    BaseType = parsed.BaseType,
+                    MaxLen = parsed.MaxLen,
+                    Precision = parsed.Precision,
+                    Scale = parsed.Scale
                 };
             }
 
-            private static bool TryValidateInteger(string raw, string type, out string msg)
-            {
-                msg = string.Empty;
-
-                if (!long.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out _))
-                {
-                    msg = "Invalid Integer";
-                    return false;
-                }
-
-                return true;
-            }
-
-            private static bool TryValidateDecimal(string raw, InputTypeInfo info, out string msg)
-            {
-                msg = string.Empty;
-
-                if (!decimal.TryParse(raw, NumberStyles.Any, CultureInfo.InvariantCulture, out _))
-                {
-                    msg = "Invalid Decimal";
-                    return false;
-                }
-
-                return true;
-            }
-
-            public string GetValue(string table, string column)
-            {
-                string key = K(table, column);
-
-                if (_inputs.TryGetValue(key, out FrameworkElement ctrl))
-                {
-                    return GetValueTextInDefaultUnit(ctrl);
-                }
-
-                return string.Empty;
-            }
-
-            public bool TryGetValue(string table, string column, out string value)
-            {
-                value = string.Empty;
-
-                string key = K(table, column);
-
-                if (!_inputs.TryGetValue(key, out FrameworkElement ctrl))
-                    return false;
-
-                value = GetValueTextInDefaultUnit(ctrl);
-                return true;
-            }
-
-            public FrameworkElement? GetControl(string table, string column)
-            {
-                string key = K(table, column);
-
-                if (_inputs.TryGetValue(key, out FrameworkElement ctrl))
-                    return ctrl;
-
-                return null;
-            }
-
-            public Dictionary<string, string> GetAllValues()
-            {
-                Dictionary<string, string> values = new Dictionary<string, string>();
-
-                foreach (var item in _inputs)
-                {
-                    FrameworkElement ctrl = item.Value;
-
-                    if (TryGetMeta(ctrl, out FieldMeta meta))
-                    {
-                        string key = $"{meta.Table}.{meta.Column}";
-                        values[key] = GetValueTextInDefaultUnit(ctrl);
-                    }
-                    else
-                    {
-                        values[item.Key] = GetValueTextInDefaultUnit(ctrl);
-                    }
-                }
-
-                return values;
-            }
-            public bool SetValue(
-    string table,
-    string column,
-    object? value,
-    bool validate = true,
-    bool notify = true)
-            {
-                string key = K(table, column);
-
-                if (!_inputs.TryGetValue(key, out FrameworkElement ctrl))
-                    return false;
-
-                bool oldSuppress = SuppressChange;
-
-                try
-                {
-                    SuppressChange = true;
-
-                    FieldMeta? meta = null;
-                    TryGetMeta(ctrl, out meta!);
-
-                    SetControlValueText(ctrl, value, meta);
-
-                    if (validate)
-                        ValidateControl(ctrl);
-
-                    if (notify)
-                        NotifyChanged(ctrl);
-
-                    return true;
-                }
-                finally
-                {
-                    SuppressChange = oldSuppress;
-                }
-            }
-
-            private static void SetControlValueText(
-                FrameworkElement ctrl,
-                object? value,
-                FieldMeta? meta = null)
-            {
-                string text = value?.ToString() ?? string.Empty;
-
-                switch (ctrl)
-                {
-                    case ExtendedTextBox etb:
-                        if (meta != null)
-                        {
-                            text = ConvertDefaultUnitValueToSelectedUnitText(etb, meta, text);
-                        }
-
-                        etb.LeftText = text;
-                        break;
-
-                    case TextBox tb:
-                        tb.Text = text;
-                        break;
-
-                    case GeneratedOptionComboBox gcb:
-                        SetCustomDropDownValue(gcb, text);
-                        break;
-
-                    case ComboBox cb:
-                        SetComboBoxValue(cb, text);
-                        break;
-
-                    case CheckBox cbx:
-                        cbx.IsChecked = ToBool(text);
-                        break;
-
-                    case GeneratedOptionDropDown gdd:
-                        SetCustomDropDownValue(gdd, text);
-                        break;
-                }
-            }
-
-            private static string ConvertDefaultUnitValueToSelectedUnitText(
-    ExtendedTextBox etb,
-    FieldMeta meta,
-    string rawText)
-            {
-                if (string.IsNullOrWhiteSpace(rawText))
-                    return string.Empty;
-
-                if (!double.TryParse(
-                        rawText,
-                        NumberStyles.Any,
-                        CultureInfo.InvariantCulture,
-                        out double baseValue))
-                {
-                    return rawText;
-                }
-
-                string fromUnit = meta.DefaultUnit?.Trim() ?? string.Empty;
-
-                string toUnit = GetSelectedUnitSafe(etb, meta.SelectedUnit);
-
-                if (string.IsNullOrWhiteSpace(toUnit))
-                    toUnit = fromUnit;
-
-                meta.SelectedUnit = toUnit;
-
-                ApplyEngineNumberFormat(etb, meta);
-
-                if (string.IsNullOrWhiteSpace(fromUnit) ||
-                    string.IsNullOrWhiteSpace(toUnit) ||
-                    string.Equals(fromUnit, toUnit, StringComparison.OrdinalIgnoreCase))
-                {
-                    return FormatNumberForTextBox(baseValue, etb.NumberFormat);
-                }
-
-                double convertedValue = UnitConverisonEngine.ConvertValue(
-                    meta.Parameter,
-                    baseValue,
-                    fromUnit,
-                    toUnit);
-
-                return FormatNumberForTextBox(convertedValue, etb.NumberFormat);
-            }
-
-            private string GetValueTextInDefaultUnit(FrameworkElement ctrl)
-            {
-                string displayedText = GetControlValueText(ctrl);
-
-                if (ctrl is not ExtendedTextBox etb ||
-                    !TryGetMeta(ctrl, out FieldMeta meta) ||
-                    string.IsNullOrWhiteSpace(displayedText))
-                {
-                    return displayedText;
-                }
-
-                if (!double.TryParse(
-                        displayedText,
-                        NumberStyles.Any,
-                        CultureInfo.InvariantCulture,
-                        out double displayedValue))
-                {
-                    return displayedText;
-                }
-
-                string defaultUnit = meta.DefaultUnit?.Trim() ?? string.Empty;
-                string selectedUnit = GetSelectedUnitSafe(etb, meta.SelectedUnit);
-
-                if (string.IsNullOrWhiteSpace(selectedUnit))
-                    selectedUnit = defaultUnit;
-
-                meta.SelectedUnit = selectedUnit;
-
-                if (string.IsNullOrWhiteSpace(defaultUnit) ||
-                    string.IsNullOrWhiteSpace(selectedUnit) ||
-                    string.Equals(selectedUnit, defaultUnit, StringComparison.OrdinalIgnoreCase))
-                {
-                    return displayedText;
-                }
-
-                double defaultValue = UnitConverisonEngine.ConvertValue(
-                    meta.Parameter,
-                    displayedValue,
-                    selectedUnit,
-                    defaultUnit);
-
-                return defaultValue.ToString("0.##########", CultureInfo.InvariantCulture);
-            }
-
-            private static string FormatNumberForTextBox(double value, string? numberFormat)
-            {
-                if (double.IsNaN(value) || double.IsInfinity(value))
-                    return string.Empty;
-
-                if (string.IsNullOrWhiteSpace(numberFormat))
-                    return value.ToString("0.##########", CultureInfo.InvariantCulture);
-
-                try
-                {
-                    return value.ToString(numberFormat, CultureInfo.InvariantCulture);
-                }
-                catch
-                {
-                    return value.ToString("0.##########", CultureInfo.InvariantCulture);
-                }
-            }
-
-            private static void SetComboBoxValue(ComboBox cb, string text)
-            {
-                if (cb == null)
-                    return;
-
-                foreach (object item in cb.Items)
-                {
-                    if (string.Equals(item?.ToString(), text, StringComparison.OrdinalIgnoreCase))
-                    {
-                        cb.SelectedItem = item;
-                        return;
-                    }
-                }
-
-                cb.Text = text;
-            }
-
-            private static bool ToBool(string text)
-            {
-                if (bool.TryParse(text, out bool result))
-                    return result;
-
-                if (text == "1" || text.Equals("yes", StringComparison.OrdinalIgnoreCase) || text.Equals("true", StringComparison.OrdinalIgnoreCase))
-                    return true;
-
-                return false;
-            }
-
-            private static void SetCustomDropDownValue(object control, string text)
-            {
-                if (control == null)
-                    return;
-
-                // First try SetInitialValue(value)
-                var method = control.GetType().GetMethod("SetInitialValue");
-                if (method != null)
-                {
-                    method.Invoke(control, new object?[] { text });
-                    return;
-                }
-
-                // Then try ValueText property
-                var prop = control.GetType().GetProperty("ValueText");
-                if (prop != null && prop.CanWrite)
-                {
-                    prop.SetValue(control, text);
-                    return;
-                }
-
-                // Then try Text property
-                var textProp = control.GetType().GetProperty("Text");
-                if (textProp != null && textProp.CanWrite)
-                {
-                    textProp.SetValue(control, text);
-                }
-            }
             #endregion
         }
 
