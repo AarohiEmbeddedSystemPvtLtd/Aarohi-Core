@@ -23,6 +23,54 @@ namespace AarohiWpfControls.Helper_Classes
             ExtendedTextBox = 1
         }
 
+        public enum LabelPlacement
+        {
+            Top = 0,
+            Left = 1
+        }
+
+        public const string ContainerStyleKey = "WpfInputGen.ContainerStyle";
+        public const string LabelStyleKey = "WpfInputGen.LabelStyle";
+        public const string TextBoxStyleKey = "WpfInputGen.TextBoxStyle";
+        public const string ExtendedTextBoxStyleKey = "WpfInputGen.ExtendedTextBoxStyle";
+        public const string DropDownStyleKey = "WpfInputGen.DropDownStyle";
+        public const string CheckBoxStyleKey = "WpfInputGen.CheckBoxStyle";
+
+        public static readonly DependencyProperty IsInvalidProperty =
+            DependencyProperty.RegisterAttached(
+                "IsInvalid",
+                typeof(bool),
+                typeof(WpfInputGen),
+                new PropertyMetadata(false));
+
+        public static bool GetIsInvalid(DependencyObject obj) => (bool)obj.GetValue(IsInvalidProperty);
+        public static void SetIsInvalid(DependencyObject obj, bool value) => obj.SetValue(IsInvalidProperty, value);
+
+        public static readonly DependencyProperty ValidationErrorProperty =
+            DependencyProperty.RegisterAttached(
+                "ValidationError",
+                typeof(string),
+                typeof(WpfInputGen),
+                new PropertyMetadata(null));
+
+        public static string? GetValidationError(DependencyObject obj) => (string?)obj.GetValue(ValidationErrorProperty);
+        public static void SetValidationError(DependencyObject obj, string? value) => obj.SetValue(ValidationErrorProperty, value);
+
+        public sealed class UiOptions
+        {
+            public LabelPlacement LabelPlacement { get; set; } = LabelPlacement.Top;
+            public double LabelWidth { get; set; } = 140;
+            public bool UseCheckBoxForBit { get; set; } = false;
+            public Action<DynamicClass.ColumnInfo, Panel, FrameworkElement>? OnControlGenerated { get; set; }
+
+            public string ContainerStyleKey { get; set; } = WpfInputGen.ContainerStyleKey;
+            public string LabelStyleKey { get; set; } = WpfInputGen.LabelStyleKey;
+            public string TextBoxStyleKey { get; set; } = WpfInputGen.TextBoxStyleKey;
+            public string ExtendedTextBoxStyleKey { get; set; } = WpfInputGen.ExtendedTextBoxStyleKey;
+            public string DropDownStyleKey { get; set; } = WpfInputGen.DropDownStyleKey;
+            public string CheckBoxStyleKey { get; set; } = WpfInputGen.CheckBoxStyleKey;
+        }
+
         public sealed class InputTypeInfo
         {
             public string BaseType = "varchar";
@@ -78,6 +126,7 @@ namespace AarohiWpfControls.Helper_Classes
             public Action<string, string, string>? OnInputChanged { get; set; }
             public IReadOnlyDictionary<string, FrameworkElement> Inputs => _inputs;
             public TextInputMode TextMode { get; set; }
+            public UiOptions Options { get; set; } = new UiOptions();
 
             internal Context(TextInputMode textMode = TextInputMode.ExtendedTextBox)
             {
@@ -869,12 +918,19 @@ namespace AarohiWpfControls.Helper_Classes
                 string errorMsg = string.IsNullOrWhiteSpace(msg) ? "Invalid" : msg;
                 _errorsByControl[c] = errorMsg;
 
+                SetIsInvalid(c, true);
+                SetValidationError(c, errorMsg);
+                c.ToolTip = errorMsg;
+
+                // If the caller attached a custom XAML Style/Template with an IsInvalid trigger, let it handle visuals.
+                if (HasIsInvalidTrigger(c))
+                    return;
+
                 Border? chrome = FindNamedBorder(c, "ControlChrome");
                 if (chrome != null)
                 {
                     chrome.Background = Brushes.MistyRose;
                     chrome.BorderBrush = Brushes.IndianRed;
-                    c.ToolTip = errorMsg;
                     return;
                 }
 
@@ -882,7 +938,6 @@ namespace AarohiWpfControls.Helper_Classes
                 {
                     ctrl.Background = Brushes.MistyRose;
                     ctrl.BorderBrush = Brushes.IndianRed;
-                    ctrl.ToolTip = errorMsg;
                 }
             }
 
@@ -892,6 +947,13 @@ namespace AarohiWpfControls.Helper_Classes
                     return;
 
                 _errorsByControl.Remove(c);
+
+                SetIsInvalid(c, false);
+                SetValidationError(c, null);
+                c.ToolTip = null;
+
+                if (HasIsInvalidTrigger(c))
+                    return;
 
                 Border? chrome = FindNamedBorder(c, "ControlChrome");
                 if (chrome != null)
@@ -906,7 +968,6 @@ namespace AarohiWpfControls.Helper_Classes
                     else
                         chrome.SetResourceReference(Border.BorderBrushProperty, "AppBrush.Border");
 
-                    c.ToolTip = null;
                     return;
                 }
 
@@ -914,8 +975,32 @@ namespace AarohiWpfControls.Helper_Classes
                 {
                     ctrl.Background = meta.OriginalBackground;
                     ctrl.ClearValue(Control.BorderBrushProperty);
-                    ctrl.ToolTip = null;
                 }
+            }
+
+            private static bool HasIsInvalidTrigger(FrameworkElement element)
+            {
+                Style? style = element.Style;
+                while (style != null)
+                {
+                    foreach (TriggerBase tb in style.Triggers)
+                    {
+                        if (tb is Trigger t && t.Property == IsInvalidProperty)
+                            return true;
+                    }
+                    style = style.BasedOn;
+                }
+
+                if (element is Control ctrl && ctrl.Template != null)
+                {
+                    foreach (TriggerBase tb in ctrl.Template.Triggers)
+                    {
+                        if (tb is Trigger t && t.Property == IsInvalidProperty)
+                            return true;
+                    }
+                }
+
+                return false;
             }
 
             private static Border? FindNamedBorder(DependencyObject root, string name)
@@ -1440,16 +1525,67 @@ namespace AarohiWpfControls.Helper_Classes
 
             #region UI Generator
 
+            public bool SetFieldReadOnly(string table, string col, bool readOnly)
+            {
+                var ctrl = GetControl(table, col);
+                if (ctrl == null)
+                    return false;
+
+                ApplyReadOnlyState(ctrl, readOnly);
+                return true;
+            }
+
+            public int SetSectionReadOnly(string table, bool readOnly)
+            {
+                string prefix = (table ?? string.Empty).Trim() + "::";
+                int count = 0;
+
+                foreach (var kv in _inputs)
+                {
+                    if (!kv.Key.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) || kv.Value == null)
+                        continue;
+
+                    ApplyReadOnlyState(kv.Value, readOnly);
+                    count++;
+                }
+
+                return count;
+            }
+
+            private static void ApplyReadOnlyState(FrameworkElement ctrl, bool readOnly)
+            {
+                switch (ctrl)
+                {
+                    case ExtendedTextBox etb:
+                        etb.LeftEditable = !readOnly;
+                        break;
+
+                    case TextBox tb:
+                        tb.IsReadOnly = readOnly;
+                        break;
+
+                    default:
+                        ctrl.IsEnabled = !readOnly;
+                        break;
+                }
+            }
+
             public void BuildSection(
                 string table,
                 List<DynamicClass.ColumnInfo> cols,
                 Panel host,
                 bool skipPumpModelCols = false,
                 bool skipSetCols = false,
-                string titleResourceKey = "TextBrush")
+                string titleResourceKey = "TextBrush",
+                string? onlyGroup = null,
+                IEnumerable<string>? excludeColumns = null)
             {
                 if (cols == null || host == null)
                     return;
+
+                HashSet<string>? excluded = excludeColumns != null
+                    ? new HashSet<string>(excludeColumns.Where(x => !string.IsNullOrWhiteSpace(x)).Select(x => x.Trim()), StringComparer.OrdinalIgnoreCase)
+                    : null;
 
                 List<FrameworkElement> controls = new List<FrameworkElement>();
 
@@ -1459,6 +1595,13 @@ namespace AarohiWpfControls.Helper_Classes
                         continue;
 
                     if (string.Equals(col.Group?.Trim(), "Hidden", StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    if (!string.IsNullOrWhiteSpace(onlyGroup) &&
+                        !string.Equals(col.Group?.Trim(), onlyGroup.Trim(), StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    if (excluded != null && excluded.Contains(col.Name))
                         continue;
 
                     if (skipPumpModelCols)
@@ -1519,7 +1662,8 @@ namespace AarohiWpfControls.Helper_Classes
                         scale: scale,
                         opt: col.HasOptions ? col.Options : null,
                         defaultValue: defaultValue,
-                        column: col);
+                        column: col,
+                        resourceHost: host);
 
                     controls.Add(p);
                 }
@@ -1557,7 +1701,22 @@ namespace AarohiWpfControls.Helper_Classes
                 string[]? opt = null,
                 object? defaultValue = null) =>
                 GenerateInput(table, colName, inputName, unit, defUnit, selUnit, parameter, required,
-                    titleResourceKey, dataType, precision, scale, opt, defaultValue, column: null);
+                    titleResourceKey, dataType, precision, scale, opt, defaultValue, column: null, resourceHost: null);
+
+            private static bool TryApplyStyle(FrameworkElement element, FrameworkElement? resourceHost, string? styleKey)
+            {
+                if (string.IsNullOrWhiteSpace(styleKey))
+                    return false;
+
+                object? res = resourceHost?.TryFindResource(styleKey) ?? Application.Current?.TryFindResource(styleKey);
+                if (res is Style style && (style.TargetType == null || style.TargetType.IsInstanceOfType(element)))
+                {
+                    element.Style = style;
+                    return true;
+                }
+
+                return false;
+            }
 
             private FrameworkElement GenerateInput(
                 string table,
@@ -1574,40 +1733,76 @@ namespace AarohiWpfControls.Helper_Classes
                 int? scale,
                 string[]? opt,
                 object? defaultValue,
-                DynamicClass.ColumnInfo? column)
+                DynamicClass.ColumnInfo? column,
+                FrameworkElement? resourceHost)
             {
-                StackPanel panel = new StackPanel
+                Panel panel;
+                if (Options.LabelPlacement == LabelPlacement.Left)
                 {
-                    Margin = new Thickness(10, 8, 10, 8),
-                    HorizontalAlignment = HorizontalAlignment.Stretch
-                };
+                    var grid = new Grid
+                    {
+                        HorizontalAlignment = HorizontalAlignment.Stretch
+                    };
+                    grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(Options.LabelWidth) });
+                    grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                    panel = grid;
+                }
+                else
+                {
+                    panel = new StackPanel
+                    {
+                        HorizontalAlignment = HorizontalAlignment.Stretch
+                    };
+                }
+
+                if (!TryApplyStyle(panel, resourceHost, Options.ContainerStyleKey))
+                    panel.Margin = new Thickness(10, 8, 10, 8);
 
                 TextBlock label = new TextBlock
                 {
-                    Text = GeneratedInputLabelEditor.FormatLabel(inputName, required),
-                    FontWeight = FontWeights.SemiBold,
-                    FontSize = 13,
-                    Margin = new Thickness(4, 0, 0, 6),
-                    Opacity = 0.85
+                    Text = GeneratedInputLabelEditor.FormatLabel(inputName, required)
                 };
 
-                label.SetResourceReference(TextBlock.ForegroundProperty, titleResourceKey);
+                if (!TryApplyStyle(label, resourceHost, Options.LabelStyleKey))
+                {
+                    label.FontWeight = FontWeights.SemiBold;
+                    label.FontSize = 13;
+                    label.Opacity = 0.85;
+                    label.Margin = Options.LabelPlacement == LabelPlacement.Left
+                        ? new Thickness(4, 0, 10, 0)
+                        : new Thickness(4, 0, 0, 6);
+                    if (Options.LabelPlacement == LabelPlacement.Left)
+                        label.VerticalAlignment = VerticalAlignment.Center;
+
+                    label.SetResourceReference(TextBlock.ForegroundProperty, titleResourceKey);
+                }
+
                 if (column != null)
                     GeneratedInputLabelEditor.Attach(label, DynamicDatabaseTable.DefaultSchema, table, column);
+
+                if (Options.LabelPlacement == LabelPlacement.Left)
+                    Grid.SetColumn(label, 0);
+
                 panel.Children.Add(label);
 
                 double controlHeight = 38;
+                FrameworkElement generatedControl;
 
                 if (opt != null)
                 {
                     GeneratedOptionDropDown cb = new GeneratedOptionDropDown
                     {
-                        Height = controlHeight,
                         HorizontalAlignment = HorizontalAlignment.Stretch
                     };
 
+                    if (!TryApplyStyle(cb, resourceHost, Options.DropDownStyleKey))
+                        cb.Height = controlHeight;
+
                     cb.SetOptions(opt);
                     cb.SetInitialValue(defaultValue);
+
+                    if (Options.LabelPlacement == LabelPlacement.Left)
+                        Grid.SetColumn(cb, 1);
 
                     panel.Children.Add(cb);
                     RegisterExistingControl(
@@ -1622,20 +1817,58 @@ namespace AarohiWpfControls.Helper_Classes
                         selectedUnit: selUnit,
                         precision: precision,
                         scale: scale);
+                    generatedControl = cb;
+                }
+                else if (Options.UseCheckBoxForBit && WpfInputTypeHelper.NormalizeType(dataType) == "bit")
+                {
+                    CheckBox cbx = new CheckBox
+                    {
+                        IsChecked = WpfInputTypeHelper.TryParseBit(SafeToText(defaultValue), out bool b) && b
+                    };
+
+                    if (!TryApplyStyle(cbx, resourceHost, Options.CheckBoxStyleKey))
+                    {
+                        cbx.VerticalAlignment = VerticalAlignment.Center;
+                        cbx.Margin = new Thickness(2, 4, 0, 4);
+                    }
+
+                    if (Options.LabelPlacement == LabelPlacement.Left)
+                        Grid.SetColumn(cbx, 1);
+
+                    panel.Children.Add(cbx);
+                    RegisterExistingControl(
+                        table,
+                        colName,
+                        cbx,
+                        required,
+                        dataType,
+                        unit,
+                        parameter,
+                        defUnit,
+                        selUnit,
+                        precision,
+                        scale);
+                    generatedControl = cbx;
                 }
                 else if (TextMode == TextInputMode.TextBox)
                 {
                     TextBox tb = new TextBox
                     {
-                        Height = controlHeight,
                         Text = SafeToText(defaultValue),
-                        VerticalContentAlignment = VerticalAlignment.Center,
-                        Padding = new Thickness(8, 0, 5, 0),
                         HorizontalAlignment = HorizontalAlignment.Stretch
                     };
 
-                    tb.SetResourceReference(TextBox.BackgroundProperty, "PanelBgBrush");
-                    tb.SetResourceReference(TextBox.ForegroundProperty, "TextBrush");
+                    if (!TryApplyStyle(tb, resourceHost, Options.TextBoxStyleKey))
+                    {
+                        tb.Height = controlHeight;
+                        tb.VerticalContentAlignment = VerticalAlignment.Center;
+                        tb.Padding = new Thickness(8, 0, 5, 0);
+                        tb.SetResourceReference(TextBox.BackgroundProperty, "PanelBgBrush");
+                        tb.SetResourceReference(TextBox.ForegroundProperty, "TextBrush");
+                    }
+
+                    if (Options.LabelPlacement == LabelPlacement.Left)
+                        Grid.SetColumn(tb, 1);
 
                     panel.Children.Add(tb);
 
@@ -1661,6 +1894,7 @@ namespace AarohiWpfControls.Helper_Classes
                             validate: true,
                             notify: false);
                     }
+                    generatedControl = tb;
                 }
                 else
                 {
@@ -1674,9 +1908,14 @@ namespace AarohiWpfControls.Helper_Classes
 
                     ExtendedTextBox etb = new ExtendedTextBox
                     {
-                        Height = controlHeight,
                         HorizontalAlignment = HorizontalAlignment.Stretch
                     };
+
+                    if (!TryApplyStyle(etb, resourceHost, Options.ExtendedTextBoxStyleKey))
+                        etb.Height = controlHeight;
+
+                    if (Options.LabelPlacement == LabelPlacement.Left)
+                        Grid.SetColumn(etb, 1);
 
                     panel.Children.Add(etb);
 
@@ -1702,7 +1941,11 @@ namespace AarohiWpfControls.Helper_Classes
                             validate: true,
                             notify: false);
                     }
+                    generatedControl = etb;
                 }
+
+                if (column != null)
+                    Options.OnControlGenerated?.Invoke(column, panel, generatedControl);
 
                 return panel;
             }
