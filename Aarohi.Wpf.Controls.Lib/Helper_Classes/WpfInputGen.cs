@@ -9,6 +9,7 @@ using System.Linq;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
+using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Media;
 using ExtendedTextBox = AarohiWpfControls.Controls.TextBox.ExtendedTextBox;
@@ -27,6 +28,12 @@ namespace AarohiWpfControls.Helper_Classes
         {
             Top = 0,
             Left = 1
+        }
+
+        public enum ValidationIconPlacement
+        {
+            InsideRight = 0,
+            OutsideRight = 1
         }
 
         public const string ContainerStyleKey = "WpfInputGen.ContainerStyle";
@@ -58,10 +65,62 @@ namespace AarohiWpfControls.Helper_Classes
 
         public sealed class UiOptions
         {
+            private bool _showValidationIcon = true;
+            private bool _highlightInvalidControl = true;
+            private string _validationIconText = "i";
+            private ValidationIconPlacement _validationIconPlacement = ValidationIconPlacement.InsideRight;
+
+            internal Action? OnValidationOptionsChanged { get; set; }
+
             public LabelPlacement LabelPlacement { get; set; } = LabelPlacement.Top;
             public double LabelWidth { get; set; } = 140;
             public bool UseCheckBoxForBit { get; set; } = false;
             public Action<DynamicClass.ColumnInfo, Panel, FrameworkElement>? OnControlGenerated { get; set; }
+
+            public bool ShowValidationIcon
+            {
+                get => _showValidationIcon;
+                set
+                {
+                    if (_showValidationIcon == value) return;
+                    _showValidationIcon = value;
+                    OnValidationOptionsChanged?.Invoke();
+                }
+            }
+
+            public bool HighlightInvalidControl
+            {
+                get => _highlightInvalidControl;
+                set
+                {
+                    if (_highlightInvalidControl == value) return;
+                    _highlightInvalidControl = value;
+                    OnValidationOptionsChanged?.Invoke();
+                }
+            }
+
+            public string ValidationIconText
+            {
+                get => _validationIconText;
+                set
+                {
+                    string next = string.IsNullOrWhiteSpace(value) ? "i" : value.Trim();
+                    if (string.Equals(_validationIconText, next, StringComparison.Ordinal)) return;
+                    _validationIconText = next;
+                    OnValidationOptionsChanged?.Invoke();
+                }
+            }
+
+            public ValidationIconPlacement ValidationIconPlacement
+            {
+                get => _validationIconPlacement;
+                set
+                {
+                    if (_validationIconPlacement == value) return;
+                    _validationIconPlacement = value;
+                    OnValidationOptionsChanged?.Invoke();
+                }
+            }
 
             public string ContainerStyleKey { get; set; } = WpfInputGen.ContainerStyleKey;
             public string LabelStyleKey { get; set; } = WpfInputGen.LabelStyleKey;
@@ -69,6 +128,115 @@ namespace AarohiWpfControls.Helper_Classes
             public string ExtendedTextBoxStyleKey { get; set; } = WpfInputGen.ExtendedTextBoxStyleKey;
             public string DropDownStyleKey { get; set; } = WpfInputGen.DropDownStyleKey;
             public string CheckBoxStyleKey { get; set; } = WpfInputGen.CheckBoxStyleKey;
+        }
+
+        private sealed class ValidationIconAdorner : Adorner
+        {
+            private readonly Border _badge;
+            private readonly TextBlock _glyph;
+            private readonly VisualCollection _visuals;
+            private ValidationIconPlacement _placement;
+
+            public ValidationIconAdorner(
+                FrameworkElement adornedElement,
+                string errorMessage,
+                string iconText,
+                ValidationIconPlacement placement)
+                : base(adornedElement)
+            {
+                IsHitTestVisible = true;
+                _placement = placement;
+
+                _glyph = new TextBlock
+                {
+                    Text = string.IsNullOrWhiteSpace(iconText) ? "i" : iconText,
+                    Foreground = Brushes.White,
+                    FontSize = 11,
+                    FontWeight = FontWeights.Bold,
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    TextAlignment = TextAlignment.Center
+                };
+
+                _badge = new Border
+                {
+                    Width = 16,
+                    Height = 16,
+                    CornerRadius = new CornerRadius(8),
+                    Background = new SolidColorBrush(Color.FromRgb(220, 38, 38)),
+                    BorderBrush = Brushes.White,
+                    BorderThickness = new Thickness(1),
+                    Child = _glyph,
+                    ToolTip = errorMessage,
+                    Cursor = Cursors.Help,
+                    SnapsToDevicePixels = true
+                };
+
+                _visuals = new VisualCollection(this) { _badge };
+            }
+
+            public void Update(string errorMessage, string iconText, ValidationIconPlacement placement)
+            {
+                _badge.ToolTip = errorMessage;
+                _glyph.Text = string.IsNullOrWhiteSpace(iconText) ? "i" : iconText;
+                if (_placement != placement)
+                {
+                    _placement = placement;
+                    InvalidateArrange();
+                }
+            }
+
+            protected override int VisualChildrenCount => _visuals.Count;
+            protected override Visual GetVisualChild(int index) => _visuals[index];
+
+            protected override Size MeasureOverride(Size constraint)
+            {
+                _badge.Measure(new Size(16, 16));
+                return AdornedElement.RenderSize;
+            }
+
+            protected override Size ArrangeOverride(Size finalSize)
+            {
+                double size = 16;
+                double y = Math.Max(0, (finalSize.Height - size) / 2.0);
+                double x;
+
+                if (AdornedElement is CheckBox cbx && cbx.Content == null && _placement == ValidationIconPlacement.InsideRight)
+                {
+                    x = Math.Min(Math.Max(0, finalSize.Width - size - 6), 22);
+                }
+                else if (_placement == ValidationIconPlacement.OutsideRight)
+                {
+                    x = finalSize.Width + 6;
+                }
+                else
+                {
+                    double rightInset = GetInsideRightInset(AdornedElement);
+                    x = Math.Max(0, finalSize.Width - size - rightInset);
+                }
+
+                _badge.Arrange(new Rect(x, y, size, size));
+                return finalSize;
+            }
+
+            private static double GetInsideRightInset(UIElement element)
+            {
+                if (element is ExtendedTextBox etb)
+                {
+                    bool hasUnits = etb.Items != null && etb.Items.Count > 0;
+                    if (hasUnits)
+                    {
+                        double unitWidth = etb.UseRightWidth ? Math.Max(76, etb.RightWidth) : 90;
+                        return unitWidth + 8;
+                    }
+                    return 8;
+                }
+
+                if (element is ComboBox || element is GeneratedOptionDropDown)
+                    return 28;
+
+                return 6;
+            }
         }
 
         public sealed class InputTypeInfo
@@ -118,19 +286,40 @@ namespace AarohiWpfControls.Helper_Classes
             private readonly Dictionary<FrameworkElement, string> _errorsByControl =
                 new Dictionary<FrameworkElement, string>();
 
+            private readonly Dictionary<FrameworkElement, ValidationIconAdorner> _adornersByControl =
+                new Dictionary<FrameworkElement, ValidationIconAdorner>();
+
+            private readonly Dictionary<FrameworkElement, RoutedEventHandler> _pendingAdornerLoaded =
+                new Dictionary<FrameworkElement, RoutedEventHandler>();
+
             private readonly TextChangedEventHandler _comboTextChangedHandler;
             private readonly DataObjectPastingEventHandler _textBoxPastingHandler;
+            private UiOptions _options;
             private bool _disposed;
 
             public bool SuppressChange { get; set; }
             public Action<string, string, string>? OnInputChanged { get; set; }
             public IReadOnlyDictionary<string, FrameworkElement> Inputs => _inputs;
             public TextInputMode TextMode { get; set; }
-            public UiOptions Options { get; set; } = new UiOptions();
+
+            public UiOptions Options
+            {
+                get => _options;
+                set
+                {
+                    if (value == null) throw new ArgumentNullException(nameof(value));
+                    if (ReferenceEquals(_options, value)) return;
+                    if (_options != null) _options.OnValidationOptionsChanged = null;
+                    _options = value;
+                    _options.OnValidationOptionsChanged = RefreshValidationVisuals;
+                    RefreshValidationVisuals();
+                }
+            }
 
             internal Context(TextInputMode textMode = TextInputMode.ExtendedTextBox)
             {
                 TextMode = textMode;
+                _options = new UiOptions { OnValidationOptionsChanged = RefreshValidationVisuals };
                 _comboTextChangedHandler = ComboBox_TextChanged;
                 _textBoxPastingHandler = TextBox_Pasting;
             }
@@ -143,11 +332,17 @@ namespace AarohiWpfControls.Helper_Classes
                 _disposed = true;
 
                 foreach (var ctrl in _metaByControl.Keys.ToList())
+                {
+                    RemoveValidationAdorner(ctrl);
                     DetachHandlers(ctrl);
+                }
 
+                _options.OnValidationOptionsChanged = null;
                 _inputs.Clear();
                 _metaByControl.Clear();
                 _errorsByControl.Clear();
+                _adornersByControl.Clear();
+                _pendingAdornerLoaded.Clear();
             }
 
             #endregion
@@ -214,6 +409,31 @@ namespace AarohiWpfControls.Helper_Classes
             #endregion
 
             #region Registration / Get Controls
+
+            public void RegisterExistingControl(
+                string table,
+                string col,
+                FrameworkElement ctrl,
+                bool required,
+                string? dataType,
+                string? unit,
+                string? parameter,
+                int? precision = null,
+                int? scale = null)
+            {
+                RegisterExistingControl(
+                    table,
+                    col,
+                    ctrl,
+                    required,
+                    dataType,
+                    unit,
+                    parameter,
+                    defaultUnit: null,
+                    selectedUnit: null,
+                    precision: precision,
+                    scale: scale);
+            }
 
             public void RegisterExistingControl(
                 string table,
@@ -299,6 +519,7 @@ namespace AarohiWpfControls.Helper_Classes
                 if (!_inputs.TryGetValue(key, out var ctrl))
                     return false;
 
+                RemoveValidationAdorner(ctrl);
                 DetachHandlers(ctrl);
                 _inputs.Remove(key);
                 _metaByControl.Remove(ctrl);
@@ -317,6 +538,7 @@ namespace AarohiWpfControls.Helper_Classes
                 {
                     if (_inputs.TryGetValue(key, out var ctrl))
                     {
+                        RemoveValidationAdorner(ctrl);
                         DetachHandlers(ctrl);
                         _metaByControl.Remove(ctrl);
                         _errorsByControl.Remove(ctrl);
@@ -910,9 +1132,20 @@ namespace AarohiWpfControls.Helper_Classes
                 ClearInvalid(ctrl);
             }
 
+            public void RefreshValidationVisuals()
+            {
+                foreach (FrameworkElement ctrl in _metaByControl.Keys.ToList())
+                {
+                    if (_errorsByControl.TryGetValue(ctrl, out string? errorMsg))
+                        MarkInvalid(ctrl, errorMsg);
+                    else
+                        ClearInvalid(ctrl);
+                }
+            }
+
             private void MarkInvalid(FrameworkElement c, string msg)
             {
-                if (!TryGetMeta(c, out _))
+                if (!TryGetMeta(c, out var meta))
                     return;
 
                 string errorMsg = string.IsNullOrWhiteSpace(msg) ? "Invalid" : msg;
@@ -922,9 +1155,20 @@ namespace AarohiWpfControls.Helper_Classes
                 SetValidationError(c, errorMsg);
                 c.ToolTip = errorMsg;
 
+                if (Options.ShowValidationIcon)
+                    ShowOrUpdateValidationAdorner(c, errorMsg);
+                else
+                    RemoveValidationAdorner(c);
+
                 // If the caller attached a custom XAML Style/Template with an IsInvalid trigger, let it handle visuals.
                 if (HasIsInvalidTrigger(c))
                     return;
+
+                if (!Options.HighlightInvalidControl)
+                {
+                    RestoreDefaultInvalidBrushes(c, meta);
+                    return;
+                }
 
                 Border? chrome = FindNamedBorder(c, "ControlChrome");
                 if (chrome != null)
@@ -951,10 +1195,16 @@ namespace AarohiWpfControls.Helper_Classes
                 SetIsInvalid(c, false);
                 SetValidationError(c, null);
                 c.ToolTip = null;
+                RemoveValidationAdorner(c);
 
                 if (HasIsInvalidTrigger(c))
                     return;
 
+                RestoreDefaultInvalidBrushes(c, meta);
+            }
+
+            private static void RestoreDefaultInvalidBrushes(FrameworkElement c, FieldMeta meta)
+            {
                 Border? chrome = FindNamedBorder(c, "ControlChrome");
                 if (chrome != null)
                 {
@@ -975,6 +1225,54 @@ namespace AarohiWpfControls.Helper_Classes
                 {
                     ctrl.Background = meta.OriginalBackground;
                     ctrl.ClearValue(Control.BorderBrushProperty);
+                }
+            }
+
+            private void ShowOrUpdateValidationAdorner(FrameworkElement c, string errorMsg)
+            {
+                if (_adornersByControl.TryGetValue(c, out var existing))
+                {
+                    existing.Update(errorMsg, Options.ValidationIconText, Options.ValidationIconPlacement);
+                    return;
+                }
+
+                AdornerLayer? layer = AdornerLayer.GetAdornerLayer(c);
+                if (layer != null)
+                {
+                    var adorner = new ValidationIconAdorner(c, errorMsg, Options.ValidationIconText, Options.ValidationIconPlacement);
+                    layer.Add(adorner);
+                    _adornersByControl[c] = adorner;
+                    return;
+                }
+
+                if (!_pendingAdornerLoaded.ContainsKey(c))
+                {
+                    RoutedEventHandler? handler = null;
+                    handler = (_, _) =>
+                    {
+                        c.Loaded -= handler;
+                        _pendingAdornerLoaded.Remove(c);
+                        if (Options.ShowValidationIcon && _errorsByControl.TryGetValue(c, out string? latestError))
+                            ShowOrUpdateValidationAdorner(c, latestError);
+                    };
+                    _pendingAdornerLoaded[c] = handler;
+                    c.Loaded += handler;
+                }
+            }
+
+            private void RemoveValidationAdorner(FrameworkElement c)
+            {
+                if (_pendingAdornerLoaded.TryGetValue(c, out var handler))
+                {
+                    c.Loaded -= handler;
+                    _pendingAdornerLoaded.Remove(c);
+                }
+
+                if (_adornersByControl.TryGetValue(c, out var adorner))
+                {
+                    AdornerLayer? layer = AdornerLayer.GetAdornerLayer(c);
+                    layer?.Remove(adorner);
+                    _adornersByControl.Remove(c);
                 }
             }
 
