@@ -1903,8 +1903,27 @@ namespace AarohiWpfControls.Helper_Classes
                 Panel host,
                 bool skipPumpModelCols = false,
                 bool skipSetCols = false,
-                string titleResourceKey = "TextBrush",
-                string? onlyGroup = null,
+                string titleResourceKey = "TextBrush")
+            {
+                BuildSection(
+                    table,
+                    cols,
+                    host,
+                    skipPumpModelCols,
+                    skipSetCols,
+                    titleResourceKey,
+                    onlyGroup: null,
+                    excludeColumns: null);
+            }
+
+            public void BuildSection(
+                string table,
+                List<DynamicClass.ColumnInfo> cols,
+                Panel host,
+                bool skipPumpModelCols,
+                bool skipSetCols,
+                string titleResourceKey,
+                string? onlyGroup,
                 IEnumerable<string>? excludeColumns = null)
             {
                 if (cols == null || host == null)
