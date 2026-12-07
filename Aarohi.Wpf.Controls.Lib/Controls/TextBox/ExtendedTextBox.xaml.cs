@@ -113,6 +113,7 @@ namespace AarohiWpfControls.Controls.TextBox
         public string? ParameterName { get; set; }
         public string NumberFormat { get; set; } = "0.###";
         public bool UseHighPrecisionConversion { get; set; } = true;
+        public bool LeftAllowScientific { get; set; } = false;
         public string? CurrentUnit => SelectedItem;
         public int LeftMaxLength
         {
@@ -326,20 +327,36 @@ namespace AarohiWpfControls.Controls.TextBox
 
             char ch = e.Text[0];
             char dec = CultureInfo.CurrentCulture.NumberFormat.NumberDecimalSeparator[0];
-            bool isDigit = char.IsDigit(ch);
-            bool isSign = ch == '-' && txtLeft.SelectionStart == 0 && !txtLeft.Text.Contains('-');
-            bool isDecimal = LeftAllowDecimal && (ch == '.' || ch == dec);
+            int caret = txtLeft.SelectionStart;
+            string current = txtLeft.Text ?? string.Empty;
+            string afterReplace = txtLeft.SelectionLength > 0
+                ? current.Remove(caret, txtLeft.SelectionLength)
+                : current;
 
-            if (!isDigit && !isSign && !isDecimal)
-            {
-                e.Handled = true;
+            if (char.IsDigit(ch))
                 return;
+
+            if (ch == '-' && caret == 0 && !afterReplace.Contains('-'))
+                return;
+
+            if (LeftAllowDecimal && (ch == '.' || ch == dec))
+            {
+                int expIdx = afterReplace.IndexOfAny(new[] { 'e', 'E' });
+                bool beforeExp = expIdx < 0 || caret <= expIdx;
+                if (beforeExp && !afterReplace.Contains('.') && !afterReplace.Contains(dec))
+                    return;
             }
 
-            if (isDecimal && (txtLeft.Text.Contains('.') || txtLeft.Text.Contains(dec)))
+            if (LeftAllowScientific)
             {
-                e.Handled = true;
+                if ((ch == 'e' || ch == 'E') && caret > 0 && !afterReplace.Contains('e') && !afterReplace.Contains('E'))
+                    return;
+
+                if ((ch == '+' || ch == '-') && caret > 0 && (afterReplace[caret - 1] == 'e' || afterReplace[caret - 1] == 'E'))
+                    return;
             }
+
+            e.Handled = true;
         }
 
         private void TxtLeft_Pasting(object sender, DataObjectPastingEventArgs e)
@@ -359,10 +376,25 @@ namespace AarohiWpfControls.Controls.TextBox
                 return;
             }
 
-            bool valid = LeftAllowDecimal
-                ? double.TryParse(pasted, NumberStyles.Float, CultureInfo.InvariantCulture, out _) ||
-                  double.TryParse(pasted, NumberStyles.Float, CultureInfo.CurrentCulture, out _)
-                : long.TryParse(pasted, NumberStyles.Integer, CultureInfo.InvariantCulture, out _);
+            string current = txtLeft.Text ?? string.Empty;
+            int caret = txtLeft.SelectionStart;
+            string candidate = current.Remove(caret, txtLeft.SelectionLength).Insert(caret, pasted);
+
+            bool valid;
+            if (!LeftAllowDecimal)
+            {
+                valid = long.TryParse(candidate, NumberStyles.Integer, CultureInfo.InvariantCulture, out _);
+            }
+            else if (LeftAllowScientific)
+            {
+                valid = (double.TryParse(candidate, NumberStyles.Float, CultureInfo.InvariantCulture, out double dv) && !double.IsNaN(dv) && !double.IsInfinity(dv)) ||
+                        (double.TryParse(candidate, NumberStyles.Float, CultureInfo.CurrentCulture, out double dvc) && !double.IsNaN(dvc) && !double.IsInfinity(dvc));
+            }
+            else
+            {
+                valid = decimal.TryParse(candidate, NumberStyles.Number, CultureInfo.InvariantCulture, out _) ||
+                        decimal.TryParse(candidate, NumberStyles.Number, CultureInfo.CurrentCulture, out _);
+            }
 
             if (!valid)
                 e.CancelCommand();

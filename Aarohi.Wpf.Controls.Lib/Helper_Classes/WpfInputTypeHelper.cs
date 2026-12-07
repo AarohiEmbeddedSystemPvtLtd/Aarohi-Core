@@ -88,6 +88,9 @@ namespace AarohiWpfControls.Helper_Classes
         public static bool IsNumericType(string t) =>
             IsIntegerType(t) || IsDecimalType(t);
 
+        public static bool IsFloatingPointType(string t) =>
+            t == "float" || t == "real";
+
         public static bool IsTextType(string t) =>
             t == "varchar" || t == "nvarchar" || t == "char" || t == "nchar" || t == "text" || t == "ntext";
 
@@ -149,6 +152,40 @@ namespace AarohiWpfControls.Helper_Classes
                         return false;
                     }
                     break;
+            }
+
+            return true;
+        }
+
+        public static bool TryValidateFloatingPoint(string raw, string sqlType, out string message)
+        {
+            message = string.Empty;
+
+            if (raw.Equals("Infinity", StringComparison.OrdinalIgnoreCase) ||
+                raw.Equals("+Infinity", StringComparison.OrdinalIgnoreCase) ||
+                raw.Equals("-Infinity", StringComparison.OrdinalIgnoreCase) ||
+                raw.Equals("NaN", StringComparison.OrdinalIgnoreCase))
+            {
+                message = "Invalid numeric value";
+                return false;
+            }
+
+            if (sqlType == "real")
+            {
+                if (!float.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out float fv) ||
+                    float.IsNaN(fv) || float.IsInfinity(fv))
+                {
+                    message = "Enter a valid floating-point number";
+                    return false;
+                }
+                return true;
+            }
+
+            if (!double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out double dv) ||
+                double.IsNaN(dv) || double.IsInfinity(dv))
+            {
+                message = "Enter a valid floating-point number";
+                return false;
             }
 
             return true;
@@ -224,6 +261,9 @@ namespace AarohiWpfControls.Helper_Classes
 
             if (IsIntegerType(t))
                 return TryValidateInteger(raw, t, out message);
+
+            if (IsFloatingPointType(t))
+                return TryValidateFloatingPoint(raw, t, out message);
 
             if (IsDecimalType(t))
                 return TryValidateDecimal(raw, precision, scale, out message);

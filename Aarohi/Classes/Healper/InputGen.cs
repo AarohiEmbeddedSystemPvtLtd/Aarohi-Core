@@ -501,12 +501,18 @@ namespace Aarohi.Classes.Healper
                 if (char.IsControl(e.KeyChar))
                     return;
 
+                string current = tb.Text ?? string.Empty;
+                int caret = tb.SelectionStart;
+                string afterReplace = tb.SelectionLength > 0
+                    ? current.Remove(caret, tb.SelectionLength)
+                    : current;
+
                 if (IsIntegerType(t))
                 {
                     if (char.IsDigit(e.KeyChar))
                         return;
 
-                    if (e.KeyChar == '-' && tb.SelectionStart == 0 && !tb.Text.Contains("-"))
+                    if (e.KeyChar == '-' && caret == 0 && !afterReplace.Contains("-"))
                         return;
 
                     e.Handled = true;
@@ -518,19 +524,30 @@ namespace Aarohi.Classes.Healper
                     if (char.IsDigit(e.KeyChar))
                         return;
 
-                    if (e.KeyChar == '-' && tb.SelectionStart == 0 && !tb.Text.Contains("-"))
+                    if (e.KeyChar == '-' && caret == 0 && !afterReplace.Contains("-"))
                         return;
 
                     char decimalSeparator = '.';
                     if (e.KeyChar == decimalSeparator)
                     {
-                        if (tb.Text.Contains(decimalSeparator.ToString()))
+                        int expIdx = afterReplace.IndexOfAny(new[] { 'e', 'E' });
+                        bool beforeExp = expIdx < 0 || caret <= expIdx;
+                        if (!beforeExp || afterReplace.Contains(decimalSeparator.ToString()))
                         {
                             e.Handled = true;
                             return;
                         }
 
                         return;
+                    }
+
+                    if (InputTypeHelper.IsFloatingPointType(t))
+                    {
+                        if ((e.KeyChar == 'e' || e.KeyChar == 'E') && caret > 0 && !afterReplace.Contains('e') && !afterReplace.Contains('E'))
+                            return;
+
+                        if ((e.KeyChar == '+' || e.KeyChar == '-') && caret > 0 && (afterReplace[caret - 1] == 'e' || afterReplace[caret - 1] == 'E'))
+                            return;
                     }
 
                     e.Handled = true;

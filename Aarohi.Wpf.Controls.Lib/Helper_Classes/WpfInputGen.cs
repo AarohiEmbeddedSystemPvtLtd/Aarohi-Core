@@ -441,8 +441,39 @@ namespace AarohiWpfControls.Helper_Classes
 
             private void TextBox_LostFocus(object sender, RoutedEventArgs e)
             {
-                if (sender is TextBox tb)
-                    ValidateTypeOnly(tb);
+                if (sender is not TextBox tb)
+                    return;
+
+                if (TryGetMeta(tb, out var meta) && meta.TypeInfo != null)
+                {
+                    string raw = (tb.Text ?? string.Empty).Trim();
+                    if (!string.IsNullOrWhiteSpace(raw) &&
+                        WpfInputTypeHelper.ValidateValueForType(
+                            raw,
+                            meta.TypeInfo.BaseType,
+                            meta.TypeInfo.MaxLen,
+                            meta.TypeInfo.Precision,
+                            meta.TypeInfo.Scale,
+                            out _))
+                    {
+                        string formatted = FormatPlainTextBoxValue(meta, raw);
+                        if (!string.Equals(tb.Text, formatted, StringComparison.Ordinal))
+                        {
+                            bool prev = SuppressChange;
+                            SuppressChange = true;
+                            try
+                            {
+                                tb.Text = formatted;
+                            }
+                            finally
+                            {
+                                SuppressChange = prev;
+                            }
+                        }
+                    }
+                }
+
+                ValidateTypeOnly(tb);
             }
 
             private void AttachComboBoxHandlers(ComboBox cb)
@@ -529,15 +560,18 @@ namespace AarohiWpfControls.Helper_Classes
                     {
                         etb.LeftNumericOnly = true;
                         etb.LeftAllowDecimal = false;
+                        etb.LeftAllowScientific = false;
                     }
                     else if (WpfInputTypeHelper.IsDecimalType(t))
                     {
                         etb.LeftNumericOnly = true;
                         etb.LeftAllowDecimal = true;
+                        etb.LeftAllowScientific = WpfInputTypeHelper.IsFloatingPointType(t);
                     }
                     else
                     {
                         etb.LeftNumericOnly = false;
+                        etb.LeftAllowScientific = false;
                     }
 
                     if (WpfInputTypeHelper.IsTextType(t) && meta.TypeInfo.MaxLen.HasValue && meta.TypeInfo.MaxLen.Value > 0)
@@ -590,13 +624,18 @@ namespace AarohiWpfControls.Helper_Classes
                     return;
 
                 string t = WpfInputTypeHelper.NormalizeType(meta.TypeInfo.BaseType);
+                string current = tb.Text ?? string.Empty;
+                int caret = tb.SelectionStart;
+                string afterReplace = tb.SelectionLength > 0
+                    ? current.Remove(caret, tb.SelectionLength)
+                    : current;
 
                 if (WpfInputTypeHelper.IsIntegerType(t))
                 {
                     if (char.IsDigit(ch))
                         return;
 
-                    if (ch == '-' && tb.SelectionStart == 0 && !tb.Text.Contains('-'))
+                    if (ch == '-' && caret == 0 && !afterReplace.Contains('-'))
                         return;
 
                     e.Handled = true;
@@ -608,14 +647,25 @@ namespace AarohiWpfControls.Helper_Classes
                     if (char.IsDigit(ch))
                         return;
 
-                    if (ch == '-' && tb.SelectionStart == 0 && !tb.Text.Contains('-'))
+                    if (ch == '-' && caret == 0 && !afterReplace.Contains('-'))
                         return;
 
                     if (ch == '.')
                     {
-                        if (tb.Text.Contains('.'))
+                        int expIdx = afterReplace.IndexOfAny(new[] { 'e', 'E' });
+                        bool beforeExp = expIdx < 0 || caret <= expIdx;
+                        if (!beforeExp || afterReplace.Contains('.'))
                             e.Handled = true;
                         return;
+                    }
+
+                    if (WpfInputTypeHelper.IsFloatingPointType(t))
+                    {
+                        if ((ch == 'e' || ch == 'E') && caret > 0 && !afterReplace.Contains('e') && !afterReplace.Contains('E'))
+                            return;
+
+                        if ((ch == '+' || ch == '-') && caret > 0 && (afterReplace[caret - 1] == 'e' || afterReplace[caret - 1] == 'E'))
+                            return;
                     }
 
                     e.Handled = true;
@@ -644,12 +694,89 @@ namespace AarohiWpfControls.Helper_Classes
                     return;
                 }
 
-                bool valid = WpfInputTypeHelper.IsIntegerType(t)
-                    ? long.TryParse(pasted, NumberStyles.Integer, CultureInfo.InvariantCulture, out _)
-                    : decimal.TryParse(pasted, NumberStyles.Number, CultureInfo.InvariantCulture, out _);
+                string current = tb.Text ?? string.Empty;
+                int caret = tb.SelectionStart;
+                string candidate = current.Remove(caret, tb.SelectionLength).Insert(caret, pasted);
+
+                bool valid;
+                if (WpfInputTypeHelper.IsIntegerType(t))
+                {
+                    valid = long.TryParse(candidate, NumberStyles.Integer, CultureInfo.InvariantCulture, out _);
+                }
+                else if (WpfInputTypeHelper.IsFloatingPointType(t))
+                {
+                    valid = double.TryParse(candidate, NumberStyles.Float, CultureInfo.InvariantCulture, out double dv) &&
+                            !double.IsNaN(dv) && !double.IsInfinity(dv);
+                }
+                else
+                {
+                    valid = decimal.TryParse(candidate, NumberStyles.Number, CultureInfo.InvariantCulture, out _);
+                }
 
                 if (!valid)
                     e.CancelCommand();
+            }
+
+            private static string? ResolvePlainTextBoxFormat(FieldMeta? meta)
+            {
+                if (meta?.TypeInfo == null)
+                    return null;
+
+                if (!string.IsNullOrWhiteSpace(meta.Parameter))
+                {
+                    string fromUnit = meta.DefaultUnit?.Trim() ?? string.Empty;
+                    string toUnit = string.IsNullOrWhiteSpace(meta.SelectedUnit) ? fromUnit : meta.SelectedUnit.Trim();
+                    return UnitConverisonEngine.GetNumberFormat(meta.Parameter, fromUnit, toUnit);
+                }
+
+                if (meta.TypeInfo.Scale.HasValue)
+                {
+                    int scale = meta.TypeInfo.Scale.Value;
+                    return scale > 0 ? "0." + new string('#', scale) : "0";
+                }
+
+                return null;
+            }
+
+            private static string FormatPlainTextBoxValue(FieldMeta? meta, string raw)
+            {
+                if (meta?.TypeInfo == null || string.IsNullOrWhiteSpace(raw))
+                    return raw;
+
+                string t = WpfInputTypeHelper.NormalizeType(meta.TypeInfo.BaseType);
+                if (!WpfInputTypeHelper.IsNumericType(t))
+                    return raw;
+
+                string? fmt = ResolvePlainTextBoxFormat(meta);
+                if (string.IsNullOrWhiteSpace(fmt))
+                    return raw;
+
+                try
+                {
+                    if (WpfInputTypeHelper.IsIntegerType(t) &&
+                        long.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out long lv))
+                    {
+                        return lv.ToString(fmt, CultureInfo.InvariantCulture);
+                    }
+
+                    if (WpfInputTypeHelper.IsFloatingPointType(t) &&
+                        double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out double dv) &&
+                        !double.IsNaN(dv) && !double.IsInfinity(dv))
+                    {
+                        return dv.ToString(fmt, CultureInfo.InvariantCulture);
+                    }
+
+                    if (decimal.TryParse(raw, NumberStyles.Number, CultureInfo.InvariantCulture, out decimal decv))
+                    {
+                        return decv.ToString(fmt, CultureInfo.InvariantCulture);
+                    }
+                }
+                catch
+                {
+                    // Fallback to raw text if format string is invalid.
+                }
+
+                return raw;
             }
 
             private static void ApplyEngineNumberFormat(ExtendedTextBox etb, FieldMeta meta)
@@ -934,6 +1061,13 @@ namespace AarohiWpfControls.Helper_Classes
                 if (!_inputs.TryGetValue(K(table, col), out var c) || c == null)
                     return DBNull.Value;
 
+                if (c is CheckBox cbx)
+                {
+                    return cbx.IsChecked.HasValue
+                        ? cbx.IsChecked.Value
+                        : (cbx.IsThreeState ? DBNull.Value : false);
+                }
+
                 if (!TryGetMeta(c, out var meta) || meta.TypeInfo == null)
                 {
                     string plainRaw = GetControlValueText(c);
@@ -996,7 +1130,8 @@ namespace AarohiWpfControls.Helper_Classes
                             break;
 
                         case TextBox tb:
-                            tb.Text = newVal;
+                            TryGetMeta(tb, out var tbMeta);
+                            tb.Text = FormatPlainTextBoxValue(tbMeta, newVal);
                             tb.SelectionStart = tb.Text.Length;
                             break;
 
@@ -1203,7 +1338,7 @@ namespace AarohiWpfControls.Helper_Classes
                         break;
 
                     case TextBox tb:
-                        tb.Text = text;
+                        tb.Text = FormatPlainTextBoxValue(meta, text);
                         break;
 
                     case GeneratedOptionComboBox gcb:
@@ -1516,6 +1651,16 @@ namespace AarohiWpfControls.Helper_Classes
                         selUnit,
                         precision,
                         scale);
+
+                    if (defaultValue != null && defaultValue != DBNull.Value)
+                    {
+                        SetValue(
+                            table,
+                            colName,
+                            defaultValue,
+                            validate: true,
+                            notify: false);
+                    }
                 }
                 else
                 {
