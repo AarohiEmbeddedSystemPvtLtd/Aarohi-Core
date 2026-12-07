@@ -65,10 +65,10 @@ namespace AarohiWpfControls.Helper_Classes
 
         public sealed class UiOptions
         {
-            private bool _showValidationIcon = true;
+            private bool _showValidationIcon = false;
             private bool _highlightInvalidControl = true;
             private string _validationIconText = "i";
-            private ValidationIconPlacement _validationIconPlacement = ValidationIconPlacement.InsideRight;
+            private ValidationIconPlacement _validationIconPlacement = ValidationIconPlacement.OutsideRight;
 
             internal Action? OnValidationOptionsChanged { get; set; }
 
@@ -267,6 +267,7 @@ namespace AarohiWpfControls.Helper_Classes
             public Brush OriginalBackground = Brushes.Transparent;
             public Brush? OriginalChromeBackground;
             public Brush? OriginalChromeBorderBrush;
+            public Thickness OriginalMargin;
             public object? OriginalTag;
 
             public string Parameter = string.Empty;
@@ -331,10 +332,11 @@ namespace AarohiWpfControls.Helper_Classes
                 if (_disposed) return;
                 _disposed = true;
 
-                foreach (var ctrl in _metaByControl.Keys.ToList())
+                foreach (var kv in _metaByControl.ToList())
                 {
-                    RemoveValidationAdorner(ctrl);
-                    DetachHandlers(ctrl);
+                    kv.Key.Margin = kv.Value.OriginalMargin;
+                    RemoveValidationAdorner(kv.Key);
+                    DetachHandlers(kv.Key);
                 }
 
                 _options.OnValidationOptionsChanged = null;
@@ -467,6 +469,7 @@ namespace AarohiWpfControls.Helper_Classes
                     OriginalBackground = (ctrl as Control)?.Background ?? Brushes.Transparent,
                     OriginalChromeBackground = chrome?.Background,
                     OriginalChromeBorderBrush = chrome?.BorderBrush,
+                    OriginalMargin = ctrl.Margin,
                     OriginalTag = ctrl.Tag,
                     Unit = unit ?? string.Empty,
                     Parameter = parameter ?? string.Empty,
@@ -478,6 +481,7 @@ namespace AarohiWpfControls.Helper_Classes
 
                 _metaByControl[ctrl] = meta;
                 _inputs[key] = ctrl;
+                ApplyValidationIconMargin(ctrl, meta);
 
                 if (ctrl is ExtendedTextBox etb)
                 {
@@ -519,6 +523,8 @@ namespace AarohiWpfControls.Helper_Classes
                 if (!_inputs.TryGetValue(key, out var ctrl))
                     return false;
 
+                if (_metaByControl.TryGetValue(ctrl, out var meta))
+                    ctrl.Margin = meta.OriginalMargin;
                 RemoveValidationAdorner(ctrl);
                 DetachHandlers(ctrl);
                 _inputs.Remove(key);
@@ -538,6 +544,8 @@ namespace AarohiWpfControls.Helper_Classes
                 {
                     if (_inputs.TryGetValue(key, out var ctrl))
                     {
+                        if (_metaByControl.TryGetValue(ctrl, out var meta))
+                            ctrl.Margin = meta.OriginalMargin;
                         RemoveValidationAdorner(ctrl);
                         DetachHandlers(ctrl);
                         _metaByControl.Remove(ctrl);
@@ -1134,12 +1142,33 @@ namespace AarohiWpfControls.Helper_Classes
 
             public void RefreshValidationVisuals()
             {
-                foreach (FrameworkElement ctrl in _metaByControl.Keys.ToList())
+                foreach (var kv in _metaByControl.ToList())
                 {
+                    FrameworkElement ctrl = kv.Key;
+                    FieldMeta meta = kv.Value;
+
+                    ApplyValidationIconMargin(ctrl, meta);
+
                     if (_errorsByControl.TryGetValue(ctrl, out string? errorMsg))
                         MarkInvalid(ctrl, errorMsg);
                     else
                         ClearInvalid(ctrl);
+                }
+            }
+
+            private void ApplyValidationIconMargin(FrameworkElement ctrl, FieldMeta meta)
+            {
+                if (Options.ShowValidationIcon && Options.ValidationIconPlacement == ValidationIconPlacement.OutsideRight)
+                {
+                    ctrl.Margin = new Thickness(
+                        meta.OriginalMargin.Left,
+                        meta.OriginalMargin.Top,
+                        Math.Max(meta.OriginalMargin.Right, 24),
+                        meta.OriginalMargin.Bottom);
+                }
+                else
+                {
+                    ctrl.Margin = meta.OriginalMargin;
                 }
             }
 
