@@ -15,6 +15,7 @@ public partial class GeneratedOptionDropDown : UserControl
     private bool _customMode;
     private bool _updating;
     private bool _suppressValueChanged;
+    public bool ClearPreviousSelectionOnOther { get; set; } = false;
 
     public GeneratedOptionDropDown()
     {
@@ -134,7 +135,9 @@ public partial class GeneratedOptionDropDown : UserControl
         string selected = Convert.ToString(PART_Combo.SelectedItem, CultureInfo.InvariantCulture)?.Trim() ?? string.Empty;
         if (IsOtherText(selected))
         {
-            EnterCustomMode();
+            //EnterCustomMode();
+            // Use configurable custom-entry functionality.
+            EnterCustomMode(ClearPreviousSelectionOnOther);
             RaiseValueChanged();
             return;
         }
@@ -173,6 +176,49 @@ public partial class GeneratedOptionDropDown : UserControl
                 Keyboard.Focus(editBox);
             }
         }));
+    }
+
+    private void EnterCustomMode(bool clearPreviousSelection)
+    {
+        // Preserve the original functionality.
+        if (!clearPreviousSelection)
+        {
+            EnterCustomMode();
+            return;
+        }
+
+        RunWithoutEvents(() =>
+        {
+            // Clear the previous selection before enabling editing.
+            PART_Combo.SelectedIndex = -1;
+
+            // Enable custom-entry mode.
+            IsCustomMode = true;
+
+            // Clear the previous text.
+            PART_Combo.Text = string.Empty;
+
+            // Close the dropdown.
+            PART_Combo.IsDropDownOpen = false;
+        });
+
+        Dispatcher.BeginInvoke(
+            System.Windows.Threading.DispatcherPriority.Input,
+            new Action(() =>
+            {
+                if (!IsCustomMode)
+                    return;
+
+                PART_Combo.ApplyTemplate();
+
+                if (PART_Combo.Template?.FindName(
+                    "PART_EditableTextBox", PART_Combo)
+                    is System.Windows.Controls.TextBox editBox)
+                {
+                    editBox.Focus();
+                    Keyboard.Focus(editBox);
+                }
+            }));
     }
 
     private void RaiseValueChanged()

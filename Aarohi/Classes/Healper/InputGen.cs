@@ -5,7 +5,6 @@ using System.ComponentModel;
 using System.Drawing;
 using System.Globalization;
 using System.Linq;
-using System.Text.RegularExpressions;
 using System.Windows.Forms;
 
 namespace Aarohi.Classes.Healper
@@ -157,43 +156,11 @@ namespace Aarohi.Classes.Healper
                 return Convert.ToString(value, CultureInfo.InvariantCulture) ?? string.Empty;
             }
 
-            private static List<string> SplitUnits(string? unitCsv)
-            {
-                return (unitCsv ?? string.Empty)
-                    .Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries)
-                    .Select(x => x.Trim())
-                    .Where(x => !string.IsNullOrWhiteSpace(x))
-                    .Distinct(StringComparer.OrdinalIgnoreCase)
-                    .ToList();
-            }
+            private static List<string> ResolveUnits(string? unitCsv, string? parameter) =>
+                InputTypeHelper.ResolveUnits(unitCsv, parameter);
 
-            private static List<string> ResolveUnits(string? unitCsv, string? parameter)
-            {
-                List<string> units = SplitUnits(unitCsv);
-                if (units.Count > 0)
-                    return units;
-
-                if (!string.IsNullOrWhiteSpace(parameter))
-                {
-                    try
-                    {
-                        units = UnitConverisonEngine.GetUnitsFromParameter(parameter);
-                    }
-                    catch
-                    {
-                        // Keep control creation resilient even if mapping is missing.
-                    }
-                }
-
-                return units;
-            }
-
-            private static string ResolveQuantityName(string column, string? parameter)
-            {
-                return !string.IsNullOrWhiteSpace(parameter)
-                    ? parameter.Trim()
-                    : (column ?? string.Empty).Trim();
-            }
+            private static string ResolveQuantityName(string column, string? parameter) =>
+                InputTypeHelper.ResolveQuantityName(column, parameter);
 
             private static void ConfigureExtendedTextBoxConversion(ExtendedTextBox etb, FieldMeta meta)
             {
@@ -224,18 +191,17 @@ namespace Aarohi.Classes.Healper
 
             private static InputTypeInfo? BuildTypeInfo(string? dataType, int? precision, int? scale)
             {
-                if (string.IsNullOrWhiteSpace(dataType))
+                var parsed = InputTypeHelper.BuildTypeInfo(dataType, precision, scale);
+                if (parsed == null)
                     return null;
 
-                InputTypeInfo info = ParseSqlType(dataType);
-
-                if (precision.HasValue)
-                    info.Precision = precision.Value;
-
-                if (scale.HasValue)
-                    info.Scale = scale.Value;
-
-                return info;
+                return new InputTypeInfo
+                {
+                    BaseType = parsed.BaseType,
+                    MaxLen = parsed.MaxLen,
+                    Precision = parsed.Precision,
+                    Scale = parsed.Scale
+                };
             }
 
             public void RegisterExistingControl(string table, string col, Control ctrl, bool required, string? dataType = null)
@@ -535,12 +501,18 @@ namespace Aarohi.Classes.Healper
                 if (char.IsControl(e.KeyChar))
                     return;
 
+                string current = tb.Text ?? string.Empty;
+                int caret = tb.SelectionStart;
+                string afterReplace = tb.SelectionLength > 0
+                    ? current.Remove(caret, tb.SelectionLength)
+                    : current;
+
                 if (IsIntegerType(t))
                 {
                     if (char.IsDigit(e.KeyChar))
                         return;
 
-                    if (e.KeyChar == '-' && tb.SelectionStart == 0 && !tb.Text.Contains("-"))
+                    if (e.KeyChar == '-' && caret == 0 && !afterReplace.Contains("-"))
                         return;
 
                     e.Handled = true;
@@ -552,19 +524,30 @@ namespace Aarohi.Classes.Healper
                     if (char.IsDigit(e.KeyChar))
                         return;
 
-                    if (e.KeyChar == '-' && tb.SelectionStart == 0 && !tb.Text.Contains("-"))
+                    if (e.KeyChar == '-' && caret == 0 && !afterReplace.Contains("-"))
                         return;
 
                     char decimalSeparator = '.';
                     if (e.KeyChar == decimalSeparator)
                     {
-                        if (tb.Text.Contains(decimalSeparator.ToString()))
+                        int expIdx = afterReplace.IndexOfAny(new[] { 'e', 'E' });
+                        bool beforeExp = expIdx < 0 || caret <= expIdx;
+                        if (!beforeExp || afterReplace.Contains(decimalSeparator.ToString()))
                         {
                             e.Handled = true;
                             return;
                         }
 
                         return;
+                    }
+
+                    if (InputTypeHelper.IsFloatingPointType(t))
+                    {
+                        if ((e.KeyChar == 'e' || e.KeyChar == 'E') && caret > 0 && !afterReplace.Contains('e') && !afterReplace.Contains('E'))
+                            return;
+
+                        if ((e.KeyChar == '+' || e.KeyChar == '-') && caret > 0 && (afterReplace[caret - 1] == 'e' || afterReplace[caret - 1] == 'E'))
+                            return;
                     }
 
                     e.Handled = true;
@@ -626,153 +609,19 @@ namespace Aarohi.Classes.Healper
                     return;
                 }
 
-                string t = NormalizeType(meta.TypeInfo.BaseType);
-
-                if (IsIntegerType(t))
+                if (!InputTypeHelper.ValidateValueForType(
+                    raw,
+                    meta.TypeInfo.BaseType,
+                    meta.TypeInfo.MaxLen,
+                    meta.TypeInfo.Precision,
+                    meta.TypeInfo.Scale,
+                    out string msg))
                 {
-                    if (!TryValidateInteger(raw, t, out string msg))
-                        MarkInvalid(ctrl, msg);
-                    else
-                        ClearInvalid(ctrl);
-
-                    return;
-                }
-
-                if (IsDecimalType(t))
-                {
-                    if (!TryValidateDecimal(raw, meta.TypeInfo, out string msg))
-                        MarkInvalid(ctrl, msg);
-                    else
-                        ClearInvalid(ctrl);
-
-                    return;
-                }
-
-                if (t == "bit")
-                {
-                    if (!TryParseBit(raw, out _))
-                        MarkInvalid(ctrl, "Enter true/false or 1/0");
-                    else
-                        ClearInvalid(ctrl);
-
-                    return;
-                }
-
-                if (IsDateType(t))
-                {
-                    if (!DateTime.TryParse(raw, CultureInfo.InvariantCulture, DateTimeStyles.AllowWhiteSpaces, out _)
-                        && !DateTime.TryParse(raw, CultureInfo.CurrentCulture, DateTimeStyles.AllowWhiteSpaces, out _))
-                    {
-                        MarkInvalid(ctrl, "Enter a valid date/time");
-                    }
-                    else
-                    {
-                        ClearInvalid(ctrl);
-                    }
-
-                    return;
-                }
-
-                if (IsTextType(t) && meta.TypeInfo.MaxLen.HasValue && raw.Length > meta.TypeInfo.MaxLen.Value)
-                {
-                    MarkInvalid(ctrl, $"Maximum {meta.TypeInfo.MaxLen.Value} characters allowed");
+                    MarkInvalid(ctrl, msg);
                     return;
                 }
 
                 ClearInvalid(ctrl);
-            }
-
-            private static bool TryValidateInteger(string raw, string sqlType, out string message)
-            {
-                message = string.Empty;
-
-                if (!long.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out long lv))
-                {
-                    message = "Enter a valid integer";
-                    return false;
-                }
-
-                switch (sqlType)
-                {
-                    case "tinyint":
-                        if (lv < byte.MinValue || lv > byte.MaxValue)
-                        {
-                            message = $"Range: {byte.MinValue} to {byte.MaxValue}";
-                            return false;
-                        }
-                        break;
-
-                    case "smallint":
-                        if (lv < short.MinValue || lv > short.MaxValue)
-                        {
-                            message = $"Range: {short.MinValue} to {short.MaxValue}";
-                            return false;
-                        }
-                        break;
-
-                    case "int":
-                        if (lv < int.MinValue || lv > int.MaxValue)
-                        {
-                            message = $"Range: {int.MinValue} to {int.MaxValue}";
-                            return false;
-                        }
-                        break;
-                }
-
-                return true;
-            }
-
-            private static bool TryValidateDecimal(string raw, InputTypeInfo info, out string message)
-            {
-                message = string.Empty;
-
-                if (raw.Equals("Infinity", StringComparison.OrdinalIgnoreCase) ||
-                    raw.Equals("+Infinity", StringComparison.OrdinalIgnoreCase) ||
-                    raw.Equals("-Infinity", StringComparison.OrdinalIgnoreCase) ||
-                    raw.Equals("NaN", StringComparison.OrdinalIgnoreCase))
-                {
-                    message = "Invalid numeric value";
-                    return false;
-                }
-
-                if (!decimal.TryParse(raw, NumberStyles.Number, CultureInfo.InvariantCulture, out _))
-                {
-                    message = "Enter a valid decimal";
-                    return false;
-                }
-
-                string normalized = raw.Trim();
-                if (normalized.StartsWith("-", StringComparison.Ordinal))
-                    normalized = normalized.Substring(1);
-
-                string[] parts = normalized.Split('.');
-                int digitsBefore = parts[0].Replace(",", string.Empty).Length;
-                int digitsAfter = parts.Length > 1 ? parts[1].Length : 0;
-                int totalDigits = digitsBefore + digitsAfter;
-
-                if (info.Scale.HasValue && digitsAfter > info.Scale.Value)
-                {
-                    message = $"Only {info.Scale.Value} digits allowed after decimal";
-                    return false;
-                }
-
-                if (info.Precision.HasValue && totalDigits > info.Precision.Value)
-                {
-                    message = $"Maximum {info.Precision.Value} digits allowed";
-                    return false;
-                }
-
-                if (info.Precision.HasValue && info.Scale.HasValue)
-                {
-                    int maxIntegerDigits = info.Precision.Value - info.Scale.Value;
-                    if (digitsBefore > maxIntegerDigits)
-                    {
-                        message = $"Maximum {maxIntegerDigits} digits allowed before decimal";
-                        return false;
-                    }
-                }
-
-                return true;
             }
 
             public bool ValidateAllRequired()
@@ -948,81 +797,7 @@ namespace Aarohi.Classes.Healper
                     }
                 }
 
-                if (string.IsNullOrWhiteSpace(raw))
-                    return DBNull.Value;
-
-                if (IsIntegerType(t))
-                {
-                    if (!long.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out long lv))
-                    {
-                        if (decimal.TryParse(raw, NumberStyles.Any, CultureInfo.InvariantCulture, out decimal decLv))
-                            lv = Convert.ToInt64(Math.Round(decLv, 0, MidpointRounding.AwayFromZero));
-                        else
-                            return DBNull.Value;
-                    }
-
-                    return t switch
-                    {
-                        "int" => lv >= int.MinValue && lv <= int.MaxValue ? (object)(int)lv : DBNull.Value,
-                        "smallint" => lv >= short.MinValue && lv <= short.MaxValue ? (object)(short)lv : DBNull.Value,
-                        "tinyint" => lv >= byte.MinValue && lv <= byte.MaxValue ? (object)(byte)lv : DBNull.Value,
-                        _ => lv
-                    };
-                }
-
-                if (t == "decimal" || t == "numeric" || t == "money" || t == "smallmoney")
-                {
-                    if (!decimal.TryParse(raw, NumberStyles.Any, CultureInfo.InvariantCulture, out decimal dv))
-                        return DBNull.Value;
-
-                    if (meta.TypeInfo.Scale.HasValue)
-                        dv = Math.Round(dv, meta.TypeInfo.Scale.Value, MidpointRounding.AwayFromZero);
-
-                    return dv;
-                }
-
-                if (t == "float")
-                {
-                    if (!double.TryParse(raw, NumberStyles.Any, CultureInfo.InvariantCulture, out double d))
-                        return DBNull.Value;
-
-                    if (meta.TypeInfo.Scale.HasValue)
-                        d = Math.Round(d, meta.TypeInfo.Scale.Value, MidpointRounding.AwayFromZero);
-
-                    return d;
-                }
-
-                if (t == "real")
-                {
-                    if (!float.TryParse(raw, NumberStyles.Any, CultureInfo.InvariantCulture, out float f))
-                        return DBNull.Value;
-
-                    if (meta.TypeInfo.Scale.HasValue)
-                        f = (float)Math.Round(f, meta.TypeInfo.Scale.Value, MidpointRounding.AwayFromZero);
-
-                    return f;
-                }
-
-                if (t == "bit")
-                {
-                    return TryParseBit(raw, out bool b) ? b : DBNull.Value;
-                }
-
-                if (IsDateType(t))
-                {
-                    if (DateTime.TryParse(raw, CultureInfo.InvariantCulture, DateTimeStyles.AllowWhiteSpaces, out DateTime dt) ||
-                        DateTime.TryParse(raw, CultureInfo.CurrentCulture, DateTimeStyles.AllowWhiteSpaces, out dt))
-                        return dt;
-
-                    return DBNull.Value;
-                }
-
-                if (t == "uniqueidentifier")
-                {
-                    return Guid.TryParse(raw, out Guid g) ? g : DBNull.Value;
-                }
-
-                return raw;
+                return InputTypeHelper.ConvertToSqlObject(raw, meta.TypeInfo.BaseType, meta.TypeInfo.Scale);
             }
 
             public bool SetTextBoxValue(string table, string col, string? value, bool triggerRules)
@@ -1549,80 +1324,13 @@ namespace Aarohi.Classes.Healper
 
             #region Type Parsing Helpers
 
-            private static InputTypeInfo ParseSqlType(string dataType)
-            {
-                string dt = NormalizeType(dataType);
+            private static string NormalizeType(string? dataType) => InputTypeHelper.NormalizeType(dataType);
 
-                var mMax = Regex.Match(dt, @"^(n?varchar)\s*\(\s*max\s*\)$", RegexOptions.IgnoreCase);
-                if (mMax.Success)
-                {
-                    return new InputTypeInfo
-                    {
-                        BaseType = mMax.Groups[1].Value.ToLowerInvariant(),
-                        MaxLen = null
-                    };
-                }
+            private static bool IsIntegerType(string t) => InputTypeHelper.IsIntegerType(t);
 
-                var mText = Regex.Match(dt, @"^(n?varchar|n?char|binary|varbinary)\s*\(\s*(\d+)\s*\)$", RegexOptions.IgnoreCase);
-                if (mText.Success)
-                {
-                    return new InputTypeInfo
-                    {
-                        BaseType = mText.Groups[1].Value.ToLowerInvariant(),
-                        MaxLen = int.Parse(mText.Groups[2].Value, CultureInfo.InvariantCulture)
-                    };
-                }
+            private static bool IsDecimalType(string t) => InputTypeHelper.IsDecimalType(t);
 
-                var mDec = Regex.Match(dt, @"^(decimal|numeric)\s*\(\s*(\d+)\s*,\s*(\d+)\s*\)$", RegexOptions.IgnoreCase);
-                if (mDec.Success)
-                {
-                    return new InputTypeInfo
-                    {
-                        BaseType = mDec.Groups[1].Value.ToLowerInvariant(),
-                        Precision = int.Parse(mDec.Groups[2].Value, CultureInfo.InvariantCulture),
-                        Scale = int.Parse(mDec.Groups[3].Value, CultureInfo.InvariantCulture)
-                    };
-                }
-
-                return new InputTypeInfo { BaseType = dt };
-            }
-
-            private static string NormalizeType(string? dataType)
-            {
-                return (dataType ?? "varchar").Trim().ToLowerInvariant();
-            }
-
-            private static bool IsIntegerType(string t) =>
-                t == "int" || t == "bigint" || t == "smallint" || t == "tinyint";
-
-            private static bool IsDecimalType(string t) =>
-                t == "decimal" || t == "numeric" || t == "float" || t == "real" || t == "money" || t == "smallmoney";
-
-            private static bool IsTextType(string t) =>
-                t == "varchar" || t == "nvarchar" || t == "char" || t == "nchar" || t == "text" || t == "ntext";
-
-            private static bool IsDateType(string t) =>
-                t == "date" || t == "datetime" || t == "datetime2" || t == "smalldatetime" || t == "time";
-
-            private static bool TryParseBit(string raw, out bool value)
-            {
-                string x = (raw ?? string.Empty).Trim();
-
-                if (x == "1" || x.Equals("true", StringComparison.OrdinalIgnoreCase) || x.Equals("yes", StringComparison.OrdinalIgnoreCase))
-                {
-                    value = true;
-                    return true;
-                }
-
-                if (x == "0" || x.Equals("false", StringComparison.OrdinalIgnoreCase) || x.Equals("no", StringComparison.OrdinalIgnoreCase))
-                {
-                    value = false;
-                    return true;
-                }
-
-                value = false;
-                return false;
-            }
+            private static bool IsTextType(string t) => InputTypeHelper.IsTextType(t);
 
             #endregion
         }
