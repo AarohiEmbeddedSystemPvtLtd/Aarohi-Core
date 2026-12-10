@@ -1,4 +1,4 @@
-using Aarohi.Classes.Healper;
+﻿using Aarohi.Classes.Healper;
 using System;
 
 namespace Aarohi.Networking
@@ -56,18 +56,82 @@ namespace Aarohi.Networking
         // false = move matching IMTS sent copy to Trash.
         // true  = permanently delete matching IMTS sent copy.
         // Default is conservative: false (move to Trash)
+        private const string ExpungePolicyValueName = "ZohoExpungePermanently";
+
+        private static string ExpungePolicyRegistryPath =>
+            $@"SOFTWARE\Aarohi\{Aarohi.Globals.AGLobals.ValueHolders.currentApp}\Settings";
+
+        // Optional additional permission check supplied by the host application.
+        public static Func<bool>? CanModifyExpungePolicy { get; set; }
+
         public static bool ExpungePermanently
         {
-            get => RegistryHelper.LoadBool(RegistryHelper.storeLocs.Settings, "ZohoExpungePermanently", false);
+            get
+            {
+                try
+                {
+                    using var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(
+                        ExpungePolicyRegistryPath,
+                        writable: false);
+
+                    return key?.GetValue(ExpungePolicyValueName) is string storedValue &&
+                           bool.TryParse(storedValue, out bool enabled) &&
+                           enabled;
+                }
+                catch
+                {
+                    return false;
+                }
+            }
             set
             {
-                bool current = ExpungePermanently;
-                if (current != value)
+                if (!IsWindowsAdministrator() ||
+                    !(CanModifyExpungePolicy?.Invoke() ?? true))
                 {
-                    System.Diagnostics.Trace.TraceWarning(
-                        $"[SECURITY AUDIT] ZohoExpungePermanently changed from {current} to {value} by user '{Environment.UserName}' at {DateTime.UtcNow:O}");
-                    RegistryHelper.SaveBool(RegistryHelper.storeLocs.Settings, "ZohoExpungePermanently", value);
+                    throw new UnauthorizedAccessException(
+                        "Administrator authorization is required to change the Zoho deletion policy.");
                 }
+
+                bool current = ExpungePermanently;
+                if (current == value)
+                {
+                    return;
+                }
+
+                using var key = Microsoft.Win32.Registry.LocalMachine.CreateSubKey(
+                    ExpungePolicyRegistryPath,
+                    writable: true);
+
+                if (key == null)
+                {
+                    throw new InvalidOperationException(
+                        "The machine registry key for the Zoho deletion policy could not be opened.");
+                }
+
+                key.SetValue(
+                    ExpungePolicyValueName,
+                    value.ToString(),
+                    Microsoft.Win32.RegistryValueKind.String);
+
+                System.Diagnostics.Trace.TraceWarning(
+                    $"[SECURITY AUDIT] ZohoExpungePermanently changed from {current} to {value} " +
+                    $"by user '{Environment.UserName}' at {DateTime.UtcNow:O}");
+            }
+        }
+
+        private static bool IsWindowsAdministrator()
+        {
+            try
+            {
+                using var identity = System.Security.Principal.WindowsIdentity.GetCurrent();
+                var principal = new System.Security.Principal.WindowsPrincipal(identity);
+
+                return principal.IsInRole(
+                    System.Security.Principal.WindowsBuiltInRole.Administrator);
+            }
+            catch
+            {
+                return false;
             }
         }
 

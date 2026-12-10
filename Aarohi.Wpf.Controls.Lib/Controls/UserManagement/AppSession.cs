@@ -1,4 +1,4 @@
-using Aarohi.UserManagment;
+﻿using Aarohi.UserManagment;
 using System;
 using System.Collections.Generic;
 using System.Data;
@@ -64,16 +64,20 @@ public sealed class AppSession
         CurrentUserId = 0;
         CurrentUserRole = string.Empty;
         CurrentShift = string.Empty;
-        IsDevUser = isDevUser;
+        IsDevUser = false;
         grantedPermissions.Clear();
 
-        if (IsDevUser)
+        if (isDevUser)
         {
-            if (!PasswordHasher.IsDevPassword(password))
+#if DEBUG
+            if (!string.Equals(CurrentUserName, "Dev@Aarohi", StringComparison.OrdinalIgnoreCase) ||
+                !UserManager.TryAuthenticate(CurrentUserName, password))
             {
                 PermissionsChanged?.Invoke(this, EventArgs.Empty);
                 return false;
             }
+
+            IsDevUser = true;
 
             try
             {
@@ -86,12 +90,16 @@ public sealed class AppSession
             }
             catch
             {
-                // Catalog load optional for dev
+                // Catalog load is optional for the developer account.
             }
 
             CurrentUserRole = "Developer";
             PermissionsChanged?.Invoke(this, EventArgs.Empty);
             return true;
+#else
+            PermissionsChanged?.Invoke(this, EventArgs.Empty);
+            return false;
+#endif
         }
 
         if (string.IsNullOrWhiteSpace(CurrentUserName))
@@ -165,7 +173,10 @@ public sealed class AppSession
             if (row[userIdColumn] != DBNull.Value && int.TryParse(Convert.ToString(row[userIdColumn]), out int userId))
             {
                 string storedPassword = Convert.ToString(row[passwordColumn])?.Trim() ?? string.Empty;
-                if (!PasswordHasher.Sha256Matches(password, storedPassword))
+                var verification = PasswordSecurity.VerifyPassword(password, storedPassword);
+
+                if (verification != PasswordSecurity.VerificationResult.Success &&
+                    verification != PasswordSecurity.VerificationResult.SuccessRehashNeeded)
                 {
                     userRole = string.Empty;
                     return 0;

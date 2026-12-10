@@ -1,4 +1,4 @@
-using Aarohi.Classes;
+﻿using Aarohi.Classes;
 using Aarohi.Classes.Common;
 using Aarohi.Classes.Healper;
 using Aarohi.Globals;
@@ -1796,39 +1796,32 @@ namespace Aarohi.UserManagment
             }
         }
 
-        private bool TryAuthenticate(
-            string userName,
-            string password)
+        private bool TryAuthenticate(string userName, string password)
         {
             try
             {
-                // 1. Emergency Developer Offline Access (Option 2: Pre-Provisioned DPAPI Credential)
                 if (string.Equals(userName, AGLobals.Utils.DevName, StringComparison.OrdinalIgnoreCase))
                 {
-                    string localEmergencyHash = RegistryHelper.LoadEncrypted(
-                        RegistryHelper.storeLocs.Credentials,
+#if DEBUG
+                    string localEmergencyHash = RegistryHelper.LoadMachineEncrypted(
                         "EmergencyDevVerifier",
                         string.Empty);
 
-                    if (!string.IsNullOrWhiteSpace(localEmergencyHash))
+                    if (!string.IsNullOrWhiteSpace(localEmergencyHash) &&
+                        PasswordSecurity.VerifyPassword(password, localEmergencyHash) ==
+                            PasswordSecurity.VerificationResult.Success)
                     {
-                        var emergencyResult = PasswordSecurity.VerifyPassword(password, localEmergencyHash);
-                        if (emergencyResult == PasswordSecurity.VerificationResult.Success)
-                        {
-                            return true;
-                        }
+                        return true;
                     }
+#else
+            return false;
+#endif
                 }
 
-                Dictionary<string, object>
-                    values =
-                        _userClass
-                            .GetRowAsDictionary(
-                                _LoginDataColumnName,
-                                userName);
+                Dictionary<string, object> values =
+                    _userClass.GetRowAsDictionary(_LoginDataColumnName, userName);
 
-                if (values == null ||
-                    values.Count == 0)
+                if (values == null || values.Count == 0)
                 {
                     MessageBox.Show(
                         "Username not found.",
@@ -1839,22 +1832,10 @@ namespace Aarohi.UserManagment
                     return false;
                 }
 
-                string dbUserName =
-                    values[
-                        _LoginDataColumnName]
-                        ?.ToString() ??
-                    string.Empty;
+                string dbUserName = values[_LoginDataColumnName]?.ToString() ?? string.Empty;
+                string dbPassword = values[_PasswordDataColumnName]?.ToString() ?? string.Empty;
 
-                string dbPassword =
-                    values[
-                        _PasswordDataColumnName]
-                        ?.ToString() ??
-                    string.Empty;
-
-                if (!string.Equals(
-                    userName,
-                    dbUserName,
-                    StringComparison.Ordinal))
+                if (!string.Equals(userName, dbUserName, StringComparison.Ordinal))
                 {
                     MessageBox.Show(
                         "Username does not match.",
@@ -1878,7 +1859,7 @@ namespace Aarohi.UserManagment
                     return false;
                 }
 
-                // Transparent auto-upgrade for legacy SHA-256 and plaintext records to PBKDF2
+                // Upgrade supported legacy password records to PBKDF2.
                 if (verification == PasswordSecurity.VerificationResult.SuccessRehashNeeded)
                 {
                     try
@@ -1889,7 +1870,7 @@ namespace Aarohi.UserManagment
                     }
                     catch
                     {
-                        // Do not block login if saving updated hash fails
+                        // Do not block login if saving the updated hash fails.
                     }
                 }
 

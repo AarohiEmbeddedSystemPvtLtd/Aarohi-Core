@@ -1,4 +1,4 @@
-using Aarohi.Globals;
+﻿using Aarohi.Globals;
 using System;
 using System.Collections.Concurrent;
 using System.Globalization;
@@ -92,12 +92,13 @@ namespace Aarohi.Configuration.DeveloperSettings
         #region Security & Access Hierarchy
 
         /// <summary>
-        /// True only if the currently logged-in user is 'Dev@Aarohi' (AGLobals.Utils.DevName).
+        /// Identifies the configured developer account in Debug builds.
         /// </summary>
         public static bool IsDevAarohi
         {
             get
             {
+#if DEBUG
                 try
                 {
                     string? user = CurrentUserProvider?.Invoke();
@@ -107,18 +108,19 @@ namespace Aarohi.Configuration.DeveloperSettings
                 {
                     return false;
                 }
+#else
+                return false;
+#endif
             }
         }
 
         /// <summary>
-        /// Security Gate Tier 1: Only 'Dev@Aarohi' can use the global Ctrl+Shift+D shortcut.
+        /// Applies the Developer Settings access check to Ctrl+Shift+D.
         /// </summary>
-        public static bool CanUseDevShortcut => IsDevAarohi;
+        public static bool CanUseDevShortcut => CanAccessSettingsUI;
 
         /// <summary>
-        /// Security Gate Tier 2: Can access Developer Settings Manager from Settings menu.
-        /// Accessible by 'Dev@Aarohi' or users with Admin/DevAccess permissions.
-        /// Regular operators are blocked.
+        /// Checks whether the current user can open Developer Settings.
         /// </summary>
         public static bool CanAccessSettingsUI
         {

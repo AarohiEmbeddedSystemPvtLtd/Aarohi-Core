@@ -1,4 +1,4 @@
-using Aarohi.Classes;
+﻿using Aarohi.Classes;
 using Aarohi.Classes.Healper;
 using Aarohi.Configuration;
 using Aarohi.Globals;
@@ -126,12 +126,16 @@ namespace Aarohi.UserManagment
         /// <param name="password">Plaintext developer password to provision.</param>
         public static void ProvisionEmergencyDevPassword(string password)
         {
+#if DEBUG
             if (string.IsNullOrWhiteSpace(password))
                 throw new ArgumentException("Password cannot be empty.", nameof(password));
 
             string pbkdf2Hash = PasswordSecurity.HashPassword(password);
-            // VAPT FIX (SEC-H-007): Save to HKLM so standard users cannot overwrite it
             RegistryHelper.SaveMachineEncrypted("EmergencyDevVerifier", pbkdf2Hash);
+#else
+    throw new NotSupportedException(
+        "Emergency developer password provisioning is available only in Debug builds.");
+#endif
         }
 
         public static string HashPassword(string password)
@@ -143,29 +147,16 @@ namespace Aarohi.UserManagment
         {
             try
             {
-                // 1. Emergency Developer Offline Access (Option 2: Pre-Provisioned DPAPI Credential)
                 if (string.Equals(userName, AGLobals.Utils.DevName, StringComparison.OrdinalIgnoreCase))
                 {
-                    // VAPT FIX (SEC-H-007): Read verified hash from machine store (tamper-proof for non-admins)
-                    string localEmergencyHash = RegistryHelper.LoadMachineEncrypted("EmergencyDevVerifier", string.Empty);
-
-                    // Fallback to legacy HKCU store if not yet migrated to HKLM
-                    if (string.IsNullOrWhiteSpace(localEmergencyHash))
+#if DEBUG
+                    if (VerifyEmergencyDevPassword(password))
                     {
-                        localEmergencyHash = RegistryHelper.LoadEncrypted(
-                            RegistryHelper.storeLocs.Credentials,
-                            "EmergencyDevVerifier",
-                            string.Empty);
+                        return true;
                     }
-
-                    if (!string.IsNullOrWhiteSpace(localEmergencyHash))
-                    {
-                        var emergencyResult = PasswordSecurity.VerifyPassword(password, localEmergencyHash);
-                        if (emergencyResult == PasswordSecurity.VerificationResult.Success)
-                        {
-                            return true;
-                        }
-                    }
+#else
+            return false;
+#endif
                 }
 
                 var values = _userClass.GetRowAsDictionary(_LoginDataColumnName, userName);
@@ -196,7 +187,7 @@ namespace Aarohi.UserManagment
                     return false;
                 }
 
-                // Transparent auto-upgrade for legacy SHA-256 and plaintext records to PBKDF2
+                // Upgrade supported legacy password records to PBKDF2.
                 if (verification == PasswordSecurity.VerificationResult.SuccessRehashNeeded)
                 {
                     try
@@ -220,6 +211,18 @@ namespace Aarohi.UserManagment
                 return false;
             }
         }
+
+        #if DEBUG
+        private static bool VerifyEmergencyDevPassword(string password)
+        {
+            string storedHash = RegistryHelper.LoadMachineEncrypted(
+                "EmergencyDevVerifier", string.Empty);
+
+            return !string.IsNullOrWhiteSpace(storedHash) &&
+                   PasswordSecurity.VerifyPassword(password, storedHash) ==
+                       PasswordSecurity.VerificationResult.Success;
+        }
+        #endif
 
         [Obsolete("Use SaveSecureRememberMeSameKeys() for new applications. SetRegistryHashes() is kept only for backward compatibility.", false)]
         [EditorBrowsable(EditorBrowsableState.Never)]
@@ -964,29 +967,14 @@ namespace Aarohi.UserManagment
         {
             try
             {
-                // 1. Emergency Developer Offline Access (Option 2: Pre-Provisioned DPAPI Credential)
                 if (string.Equals(userName, AGLobals.Utils.DevName, StringComparison.OrdinalIgnoreCase))
                 {
-                    // VAPT FIX (SEC-H-007): Read verified hash from machine store (tamper-proof for non-admins)
-                    string localEmergencyHash = RegistryHelper.LoadMachineEncrypted("EmergencyDevVerifier", string.Empty);
-
-                    // Fallback to legacy HKCU store if not yet migrated to HKLM
-                    if (string.IsNullOrWhiteSpace(localEmergencyHash))
+#if DEBUG
+                    if (VerifyEmergencyDevPassword(password))
                     {
-                        localEmergencyHash = RegistryHelper.LoadEncrypted(
-                            RegistryHelper.storeLocs.Credentials,
-                            "EmergencyDevVerifier",
-                            string.Empty);
+                        return true;
                     }
-
-                    if (!string.IsNullOrWhiteSpace(localEmergencyHash))
-                    {
-                        var emergencyResult = PasswordSecurity.VerifyPassword(password, localEmergencyHash);
-                        if (emergencyResult == PasswordSecurity.VerificationResult.Success)
-                        {
-                            return true;
-                        }
-                    }
+#endif
 
                     if (showMessage)
                     {
@@ -1049,7 +1037,7 @@ namespace Aarohi.UserManagment
                     return false;
                 }
 
-                // Transparent auto-upgrade for legacy SHA-256 and plaintext records to PBKDF2
+                // Upgrade supported legacy password records to PBKDF2.
                 if (verification == PasswordSecurity.VerificationResult.SuccessRehashNeeded)
                 {
                     try
@@ -1077,6 +1065,7 @@ namespace Aarohi.UserManagment
                 return false;
             }
         }
+
 
         /// <summary>
         /// Checks whether a registry value is in the new secure DPAPI Remember-Me format.

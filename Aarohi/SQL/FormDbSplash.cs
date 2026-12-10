@@ -1,4 +1,4 @@
-using Microsoft.Data.SqlClient;
+﻿using Microsoft.Data.SqlClient;
 using System;
 using System.Drawing;
 using System.Drawing.Drawing2D;
@@ -231,7 +231,9 @@ namespace Aarohi.SQL
                 {
                     DataSource = server,
                     InitialCatalog = "master",
-                    TrustServerCertificate = true,
+                    //TrustServerCertificate = true,
+                    Encrypt = true,
+                    TrustServerCertificate = FormDatabaseCloner.IsLocalSqlServer(server),
                     ConnectTimeout = 10,
                     IntegratedSecurity = true
                 };
@@ -352,7 +354,9 @@ namespace Aarohi.SQL
                 {
                     DataSource = server,
                     InitialCatalog = _appName,
-                    TrustServerCertificate = true,
+                    //TrustServerCertificate = true,
+                    Encrypt = true,
+                    TrustServerCertificate = FormDatabaseCloner.IsLocalSqlServer(server),
                     IntegratedSecurity = true
                 }.ConnectionString;
 
@@ -399,7 +403,9 @@ namespace Aarohi.SQL
                 {
                     DataSource = server,
                     InitialCatalog = "master",
-                    TrustServerCertificate = true,
+                    //TrustServerCertificate = true,
+                    Encrypt = true,
+                    TrustServerCertificate = FormDatabaseCloner.IsLocalSqlServer(server),
                     ConnectTimeout = 2, // 2 seconds timeout to scan quickly
                     IntegratedSecurity = true
                 };
