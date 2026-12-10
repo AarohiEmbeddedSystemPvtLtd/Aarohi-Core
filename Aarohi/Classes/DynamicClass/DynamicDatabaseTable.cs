@@ -118,6 +118,99 @@ public static class DynamicDatabaseTable
     }
 
     /// <summary>
+    /// Fast SQLite provisioning convenience method that enables WAL mode and temporarily disables
+    /// synchronous disk flushes during initial schema and metadata creation.
+    /// </summary>
+    public static bool EnsureSqliteDatabaseFast(
+        string databasePathOrName,
+        Assembly? targetAssembly = null,
+        string? targetNamespace = null,
+        bool forceSyncTablesIfDbExists = false)
+    {
+        if (string.IsNullOrWhiteSpace(databasePathOrName))
+        {
+            throw new ArgumentException("Database path or name cannot be null or empty.", nameof(databasePathOrName));
+        }
+
+        if (targetAssembly == null || targetAssembly == typeof(DynamicDatabaseTable).Assembly)
+        {
+            targetAssembly = Assembly.GetEntryAssembly() ?? Assembly.GetCallingAssembly();
+        }
+
+        var (dbFilePath, targetConnectionString) = ResolveSqliteTarget(databasePathOrName, null);
+        bool wasExisting = File.Exists(dbFilePath);
+
+        if (wasExisting && !forceSyncTablesIfDbExists)
+        {
+            return EnsureSqliteInternal(databasePathOrName, null, targetAssembly, targetNamespace, forceSyncTablesIfDbExists: false);
+        }
+
+        string? dir = Path.GetDirectoryName(Path.GetFullPath(dbFilePath));
+        if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
+        {
+            Directory.CreateDirectory(dir);
+        }
+
+        using (var initConn = new SqliteConnection(targetConnectionString))
+        {
+            initConn.Open();
+            using var cmd = initConn.CreateCommand();
+            cmd.CommandText = "PRAGMA journal_mode = WAL;";
+            cmd.ExecuteNonQuery();
+        }
+
+        var previousFactory = ConnectionFactory;
+        bool completed = false;
+
+        ConnectionFactory = () =>
+        {
+            var conn = previousFactory != null
+                ? previousFactory()
+                : new SqliteConnection(targetConnectionString);
+
+            if (conn.State != System.Data.ConnectionState.Open)
+                conn.Open();
+
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "PRAGMA synchronous = OFF;";
+            cmd.ExecuteNonQuery();
+            return conn;
+        };
+
+        try
+        {
+            completed = EnsureSqliteInternal(databasePathOrName, null, targetAssembly, targetNamespace, forceSyncTablesIfDbExists: true);
+            return completed;
+        }
+        finally
+        {
+            ConnectionFactory = previousFactory;
+            SqliteConnection.ClearAllPools();
+
+            if (completed)
+            {
+                using var flushConn = new SqliteConnection(targetConnectionString);
+                flushConn.Open();
+                using var cmd = flushConn.CreateCommand();
+                cmd.CommandText = "PRAGMA synchronous = FULL; PRAGMA wal_checkpoint(TRUNCATE);";
+                cmd.ExecuteNonQuery();
+                SqliteConnection.ClearPool(flushConn);
+            }
+            else if (!wasExisting)
+            {
+                foreach (string suffix in new[] { "", "-wal", "-shm" })
+                {
+                    string file = dbFilePath + suffix;
+                    if (File.Exists(file))
+                    {
+                        try { File.Delete(file); } catch { }
+                    }
+                }
+            }
+        }
+    }
+
+    /// <summary>
     /// Convenience method using DefaultSqlType.
     /// </summary>
     public static bool EnsureDatabase(
@@ -128,12 +221,9 @@ public static class DynamicDatabaseTable
         return EnsureDatabase(DefaultSqlType, databaseNameOrPath, connectionString, null, Assembly.GetCallingAssembly(), null, forceSyncTablesIfDbExists);
     }
 
-    private static bool EnsureSqliteInternal(
+    private static (string DbFilePath, string ConnectionString) ResolveSqliteTarget(
         string databasePathOrName,
-        string? connectionString,
-        Assembly targetAssembly,
-        string? targetNamespace,
-        bool forceSyncTablesIfDbExists)
+        string? connectionString)
     {
         string targetConnectionString;
         string dbFilePath;
@@ -174,6 +264,18 @@ public static class DynamicDatabaseTable
             var csb = new SqliteConnectionStringBuilder { DataSource = dbFilePath };
             targetConnectionString = csb.ConnectionString;
         }
+
+        return (dbFilePath, targetConnectionString);
+    }
+
+    private static bool EnsureSqliteInternal(
+        string databasePathOrName,
+        string? connectionString,
+        Assembly targetAssembly,
+        string? targetNamespace,
+        bool forceSyncTablesIfDbExists)
+    {
+        var (dbFilePath, targetConnectionString) = ResolveSqliteTarget(databasePathOrName, connectionString);
 
         ConnectionString = targetConnectionString;
         DynamicClass.ConfigureDefault(SqlType.Sqlite, () => new SqliteConnection(targetConnectionString));
