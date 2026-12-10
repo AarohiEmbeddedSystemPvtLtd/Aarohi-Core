@@ -1,16 +1,30 @@
-using System;
+﻿using System;
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
+using Aarohi.UserManagment;
 
 namespace Aarohi.Wpf.Controls.Lib.Controls.UserManagement;
 
 public static class PasswordHasher
 {
+    public static string HashPassword(string plainTextPassword)
+    {
+        return PasswordSecurity.HashPassword(plainTextPassword);
+    }
+
+    public static bool VerifyPassword(string plainTextPassword, string storedHash)
+    {
+        var result = PasswordSecurity.VerifyPassword(plainTextPassword, storedHash);
+
+        return result == PasswordSecurity.VerificationResult.Success ||
+               result == PasswordSecurity.VerificationResult.SuccessRehashNeeded;
+    }
+
+    [Obsolete("Use HashPassword to create PBKDF2 password hashes.")]
     public static string ComputeSha256Hex(string value)
     {
-        string input = value ?? string.Empty;
-        byte[] data = Encoding.UTF8.GetBytes(input);
+        byte[] data = Encoding.UTF8.GetBytes(value ?? string.Empty);
         byte[] hash = SHA256.HashData(data);
 
         StringBuilder builder = new(hash.Length * 2);
@@ -22,18 +36,7 @@ public static class PasswordHasher
         return builder.ToString();
     }
 
-    public static bool IsDevPassword(string password, DateTime? now = null)
-    {
-        string expected = GetDevPassword(now);
-        return string.Equals(password?.Trim(), expected, StringComparison.Ordinal);
-    }
-
-    public static string GetDevPassword(DateTime? now = null)
-    {
-        DateTime current = now ?? DateTime.Now;
-        return current.ToString("ddMMyyyyHH", CultureInfo.InvariantCulture);
-    }
-
+    [Obsolete("Use VerifyPassword for password verification.")]
     public static bool Sha256Matches(string plainTextPassword, string storedHash)
     {
         if (string.IsNullOrWhiteSpace(storedHash))
@@ -42,6 +45,10 @@ public static class PasswordHasher
         }
 
         string computedHash = ComputeSha256Hex(plainTextPassword);
-        return string.Equals(computedHash, storedHash.Trim(), StringComparison.OrdinalIgnoreCase);
+        string normalizedHash = storedHash.Trim().ToLowerInvariant();
+
+        return CryptographicOperations.FixedTimeEquals(
+            Encoding.UTF8.GetBytes(computedHash),
+            Encoding.UTF8.GetBytes(normalizedHash));
     }
 }

@@ -1,4 +1,4 @@
-using Microsoft.Data.SqlClient;
+﻿using Microsoft.Data.SqlClient;
 using System;
 using System.Collections.Generic;
 using System.Data;
@@ -348,23 +348,44 @@ namespace Aarohi.SQL
             }
         }
 
+        //private static bool IsLocalSqlServer(string? server)
+        internal static bool IsLocalSqlServer(string? server)
+        {
+            if (string.IsNullOrWhiteSpace(server))
+                return false;
+
+            string dataSource = server.Trim();
+
+            if (dataSource.StartsWith("tcp:", StringComparison.OrdinalIgnoreCase))
+                dataSource = dataSource.Substring(4).Trim();
+
+            int separatorIndex = dataSource.IndexOfAny(new[] { '\\', ',' });
+            string host = separatorIndex >= 0
+                ? dataSource.Substring(0, separatorIndex).Trim()
+                : dataSource;
+
+            return string.Equals(host, ".", StringComparison.Ordinal) ||
+                   string.Equals(host, "(local)", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(host, "(localdb)", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(host, "localhost", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(host, "127.0.0.1", StringComparison.Ordinal) ||
+                   string.Equals(host, "::1", StringComparison.Ordinal) ||
+                   string.Equals(host, "[::1]", StringComparison.Ordinal) ||
+                   string.Equals(host, Environment.MachineName, StringComparison.OrdinalIgnoreCase);
+        }
+
         private string GetConnectionString(bool useMaster = true)
         {
+            string server = cbServer.Text.Trim();
+
             var builder = new SqlConnectionStringBuilder
             {
-                DataSource = cbServer.Text.Trim(),
-                TrustServerCertificate = true,
+                DataSource = server,
+                InitialCatalog = useMaster ? "master" : cbSourceDb.Text,
+                Encrypt = true,
+                TrustServerCertificate = IsLocalSqlServer(server),
                 ConnectTimeout = 5
             };
-
-            if (useMaster)
-            {
-                builder.InitialCatalog = "master";
-            }
-            else
-            {
-                builder.InitialCatalog = cbSourceDb.Text;
-            }
 
             if (cbAuth.SelectedIndex == 0)
             {
@@ -726,13 +747,14 @@ namespace Aarohi.SQL
                     try { File.Delete(cleanBakPathOnServer); } catch { }
                 });
 
-                ResultConnectionString = new SqlConnectionStringBuilder
-                {
-                    DataSource = cbServer.Text.Trim(),
-                    InitialCatalog = targetDb,
-                    TrustServerCertificate = true,
-                    IntegratedSecurity = (cbAuth.SelectedIndex == 0)
-                }.ConnectionString;
+                //ResultConnectionString = new SqlConnectionStringBuilder
+                //{
+                //    DataSource = cbServer.Text.Trim(),
+                //    InitialCatalog = targetDb,
+                //    TrustServerCertificate = true,
+                //    IntegratedSecurity = (cbAuth.SelectedIndex == 0)
+                //}.ConnectionString;
+                ResultConnectionString = targetBuilder.ConnectionString;
 
                 lblStatus.Text = "Success! Database cloned and distribution package generated.";
                 MessageBox.Show($"Successfully completed:\n\n1. Database cloned as: {targetDb}\n2. Purged {tablesToWipe.Count} tables\n3. Package saved to: {outputBak}", "Developer Setup Complete", MessageBoxButtons.OK, MessageBoxIcon.Information);

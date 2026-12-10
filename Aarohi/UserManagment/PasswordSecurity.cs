@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Security.Cryptography;
 using System.Text;
 
@@ -18,6 +18,9 @@ namespace Aarohi.UserManagment
         public const int MinAllowedIterations = 100000;
         public const int MaxAllowedIterations = 500000; // Algorithmic DoS prevention ceiling
         private const string FormatPrefix = "$PBKDF2$V1$";
+
+        public static bool AllowPlaintextLegacyMigration { get; set; } = false;
+        public static bool AllowSha256LegacyMigration { get; set; } = true;
 
         public enum VerificationResult
         {
@@ -64,7 +67,6 @@ namespace Aarohi.UserManagment
             if (string.IsNullOrEmpty(enteredPassword) || string.IsNullOrEmpty(storedHash))
                 return VerificationResult.Failed;
 
-            // 1. Standard PBKDF2 verification
             if (storedHash.StartsWith(FormatPrefix, StringComparison.Ordinal))
             {
                 try
@@ -76,7 +78,6 @@ namespace Aarohi.UserManagment
                     if (!int.TryParse(parts[3], out int iterations))
                         return VerificationResult.MalformedRecord;
 
-                    // Bounds check iteration count to prevent CPU exhaustion DoS
                     if (iterations < MinAllowedIterations || iterations > MaxAllowedIterations)
                         return VerificationResult.MalformedRecord;
 
@@ -112,23 +113,21 @@ namespace Aarohi.UserManagment
                 }
             }
 
-            // 2. Legacy Migration Check: Unsalted SHA-256 (64 hex characters)
             if (storedHash.Length == 64 && IsHexString(storedHash))
             {
+                // A SHA-256 record must stay out of the plaintext migration branch.
+                if (!AllowSha256LegacyMigration)
+                    return VerificationResult.Failed;
+
                 try
                 {
                     using var sha = SHA256.Create();
-                    byte[] hashBytes = sha.ComputeHash(Encoding.UTF8.GetBytes(enteredPassword));
-                    string hex = BitConverter.ToString(hashBytes).Replace("-", "");
+                    byte[] actualHash = sha.ComputeHash(Encoding.UTF8.GetBytes(enteredPassword));
+                    byte[] expectedHash = HexStringToByteArray(storedHash);
 
-                    byte[] expectedHashBytes = HexStringToByteArray(storedHash);
-                    if (CryptographicOperations.FixedTimeEquals(hashBytes, expectedHashBytes))
-                    {
-                        return VerificationResult.SuccessRehashNeeded;
-                    }
-
-                    // Never fall through to the plaintext string check (prevents Pass-The-Hash).
-                    return VerificationResult.Failed;
+                    return CryptographicOperations.FixedTimeEquals(actualHash, expectedHash)
+                        ? VerificationResult.SuccessRehashNeeded
+                        : VerificationResult.Failed;
                 }
                 catch
                 {
@@ -136,15 +135,15 @@ namespace Aarohi.UserManagment
                 }
             }
 
-            // 3. Legacy Migration Check: Plaintext string match (only for non-hash legacy accounts)
+            if (!AllowPlaintextLegacyMigration)
+                return VerificationResult.Failed;
+
             byte[] enteredBytes = Encoding.UTF8.GetBytes(enteredPassword);
             byte[] storedBytes = Encoding.UTF8.GetBytes(storedHash);
-            if (enteredBytes.Length == storedBytes.Length && CryptographicOperations.FixedTimeEquals(enteredBytes, storedBytes))
-            {
-                return VerificationResult.SuccessRehashNeeded;
-            }
 
-            return VerificationResult.Failed;
+            return CryptographicOperations.FixedTimeEquals(enteredBytes, storedBytes)
+                ? VerificationResult.SuccessRehashNeeded
+                : VerificationResult.Failed;
         }
 
         private static bool IsHexString(string test)
