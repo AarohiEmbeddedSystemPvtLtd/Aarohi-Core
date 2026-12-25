@@ -24,6 +24,49 @@ namespace Aarohi.Classes
 
         private static void EnsureMetadataTableExists(DbConnection cn, DbTransaction? tx = null, SqlType sqlType = SqlType.Sqlite, string schema = "public")
         {
+
+
+            if (sqlType == SqlType.MySql)
+            {
+                const string sql = @"
+        CREATE TABLE IF NOT EXISTS `__Aarohi_Metadata` (
+            `Id` BIGINT NOT NULL AUTO_INCREMENT,
+
+            `TargetType` VARCHAR(16)
+                CHARACTER SET ascii NOT NULL,
+
+            `SchemaName` VARCHAR(64)
+                CHARACTER SET ascii NOT NULL,
+
+            `TableName` VARCHAR(64)
+                CHARACTER SET ascii NOT NULL,
+
+            `ColumnName` VARCHAR(64)
+                CHARACTER SET ascii NOT NULL,
+
+            `PropertyName` VARCHAR(256)
+                CHARACTER SET ascii NOT NULL,
+
+            `PropertyValue` LONGTEXT NULL,
+
+            `UpdatedAt` VARCHAR(40) NOT NULL,
+
+            PRIMARY KEY (`Id`),
+
+            CONSTRAINT `UQ_Aarohi_Meta` UNIQUE (
+                `TargetType`,
+                `SchemaName`,
+                `TableName`,
+                `ColumnName`,
+                `PropertyName`
+            )
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;";
+
+                using var cmd = CreateCommand(cn, sql, tx);
+                cmd.ExecuteNonQuery();
+
+                return;
+            }
             if (sqlType == SqlType.PostgreSql)
             {
                 var s = ResolveSchema(schema, sqlType);
@@ -60,7 +103,100 @@ CREATE TABLE IF NOT EXISTS [__Aarohi_Metadata] (
                 cmd.ExecuteNonQuery();
             }
         }
+        internal void WriteSqlServerMetadataBatch(
+    IReadOnlyList<(string Name, string? Column, string Value)> properties)
+        {
+            if (SqlType != SqlType.SqlServer)
+                throw new InvalidOperationException("SQL Server only.");
 
+            if (properties.Count == 0)
+                return;
+
+            EnsureIdent(Schema);
+
+            string table = ResolveTableName();
+
+            using var cn = Open();
+            using var tx = cn.BeginTransaction();
+
+            const int batchSize = 100;
+
+            for (int offset = 0;
+                 offset < properties.Count;
+                 offset += batchSize)
+            {
+                using var cmd = CreateCommand(cn, "", tx);
+
+                AddCommandParameter(cmd, "@s", Schema);
+                AddCommandParameter(cmd, "@t", table);
+
+                var sql = new StringBuilder();
+
+                sql.AppendLine(
+                    "DECLARE @objectId int = " +
+                    "OBJECT_ID(QUOTENAME(@s) + N'.' + " +
+                    "QUOTENAME(@t), N'U');");
+
+                sql.AppendLine(
+                    "IF @objectId IS NULL THROW 50001, " +
+                    "'Metadata target table not found.', 1;");
+
+                int count = Math.Min(
+                    batchSize, properties.Count - offset);
+
+                for (int i = 0; i < count; i++)
+                {
+                    var item = properties[offset + i];
+
+                    string n = "@n" + i;
+                    string v = "@v" + i;
+                    string c = "@c" + i;
+
+                    AddCommandParameter(cmd, n, item.Name);
+                    AddCommandParameter(cmd, v, item.Value);
+
+                    string minor = "0";
+                    string levels = "";
+
+                    if (item.Column != null)
+                    {
+                        AddCommandParameter(
+                            cmd, c, ResolveColumnName(item.Column));
+
+                        minor =
+                            $"COLUMNPROPERTY(@objectId, {c}, 'ColumnId')";
+
+                        levels =
+                            $", @level2type=N'COLUMN', @level2name={c}";
+                    }
+
+                    string args =
+                        $"@name={n}, @value={v}, " +
+                        $"@level0type=N'SCHEMA', @level0name=@s, " +
+                        $"@level1type=N'TABLE', @level1name=@t{levels}";
+
+                    sql.AppendLine(
+                        $"IF EXISTS (SELECT 1 " +
+                        $"FROM sys.extended_properties " +
+                        $"WHERE class=1 " +
+                        $"AND major_id=@objectId " +
+                        $"AND minor_id={minor} AND name={n})");
+
+                    sql.AppendLine(
+                        $"    EXEC sys.sp_updateextendedproperty {args};");
+
+                    sql.AppendLine(
+                        $"ELSE EXEC sys.sp_addextendedproperty {args};");
+                }
+
+                cmd.CommandText = sql.ToString();
+                cmd.ExecuteNonQuery();
+            }
+
+            tx.Commit();
+
+            InvalidateColumnMetadataCache();
+        }
         private bool UpsertExtendedProperty(string propName, object value, string? column = null)
         {
             EnsureIdent(Schema);
@@ -68,6 +204,17 @@ CREATE TABLE IF NOT EXISTS [__Aarohi_Metadata] (
             var physicalColumn = string.IsNullOrWhiteSpace(column) ? null : ResolveColumnName(column);
 
             using var cn = Open();
+
+            // MySQL DDL can implicitly commit transactions.
+            // Ensure the metadata table exists before starting one.
+            if (SqlType == SqlType.MySql)
+            {
+                EnsureMetadataTableExists(
+                    cn,
+                    sqlType: SqlType,
+                    schema: Schema);
+            }
+
             using var tx = cn.BeginTransaction();
             try
             {
@@ -98,6 +245,63 @@ DO UPDATE SET PropertyValue = excluded.PropertyValue, UpdatedAt = excluded.Updat
                     AddCommandParameter(cmd, "@prop", propName);
                     AddCommandParameter(cmd, "@val", value != null ? Convert.ToString(value) : (object)DBNull.Value);
                     AddCommandParameter(cmd, "@now", DateTime.UtcNow.ToString("o"));
+                    cmd.ExecuteNonQuery();
+                }
+                else if (SqlType == SqlType.MySql)
+                {
+                    var targetType =
+                        string.IsNullOrWhiteSpace(physicalColumn)
+                            ? "TABLE"
+                            : "COLUMN";
+
+                    var colKey = physicalColumn ?? "";
+                    var s = cn.Database;
+
+                    const string upsertSql = @"
+        INSERT INTO `__Aarohi_Metadata`
+        (
+            `TargetType`,
+            `SchemaName`,
+            `TableName`,
+            `ColumnName`,
+            `PropertyName`,
+            `PropertyValue`,
+            `UpdatedAt`
+        )
+        VALUES
+        (
+            @type,
+            @s,
+            @t,
+            @c,
+            @prop,
+            @val,
+            @now
+        )
+        ON DUPLICATE KEY UPDATE
+            `PropertyValue` = @val,
+            `UpdatedAt` = @now;";
+
+                    using var cmd = CreateCommand(cn, upsertSql, tx);
+
+                    AddCommandParameter(cmd, "@type", targetType);
+                    AddCommandParameter(cmd, "@s", s);
+                    AddCommandParameter(cmd, "@t", physicalTable);
+                    AddCommandParameter(cmd, "@c", colKey);
+                    AddCommandParameter(cmd, "@prop", propName);
+
+                    AddCommandParameter(
+                        cmd,
+                        "@val",
+                        value != null
+                            ? Convert.ToString(value)
+                            : (object)DBNull.Value);
+
+                    AddCommandParameter(
+                        cmd,
+                        "@now",
+                        DateTime.UtcNow.ToString("o"));
+
                     cmd.ExecuteNonQuery();
                 }
                 else
@@ -187,6 +391,42 @@ EXEC {proc}
                 InvalidateColumnMetadataCache();
                 return true;
             }
+            else if (SqlType == SqlType.MySql)
+            {
+                EnsureMetadataTableExists(
+                    cn,
+                    sqlType: SqlType,
+                    schema: Schema);
+
+                var targetType =
+                    string.IsNullOrWhiteSpace(physicalColumn)
+                        ? "TABLE"
+                        : "COLUMN";
+
+                var colKey = physicalColumn ?? "";
+
+                const string dropSql = @"
+        DELETE FROM `__Aarohi_Metadata`
+        WHERE `TargetType` = @type
+          AND `SchemaName` = @s
+          AND `TableName` = @t
+          AND `ColumnName` = @c
+          AND `PropertyName` = @prop;";
+
+                using var cmd = CreateCommand(cn, dropSql);
+
+                AddCommandParameter(cmd, "@type", targetType);
+                AddCommandParameter(cmd, "@s", cn.Database);
+                AddCommandParameter(cmd, "@t", physicalTable);
+                AddCommandParameter(cmd, "@c", colKey);
+                AddCommandParameter(cmd, "@prop", propName);
+
+                cmd.ExecuteNonQuery();
+
+                InvalidateColumnMetadataCache();
+
+                return true;
+            }
             else
             {
                 var sql = $@"
@@ -240,6 +480,44 @@ END CATCH";
                 AddCommandParameter(cmd, "@prop", propName);
                 var obj = cmd.ExecuteScalar();
                 return obj == null || obj == DBNull.Value ? null : obj;
+            }
+            else if (SqlType == SqlType.MySql)
+            {
+                EnsureMetadataTableExists(
+                    cn,
+                    sqlType: SqlType,
+                    schema: Schema);
+
+                var targetType =
+                    string.IsNullOrWhiteSpace(physicalColumn)
+                        ? "TABLE"
+                        : "COLUMN";
+
+                var colKey = physicalColumn ?? "";
+
+                const string readSql = @"
+        SELECT `PropertyValue`
+        FROM `__Aarohi_Metadata`
+        WHERE `TargetType` = @type
+          AND `SchemaName` = @s
+          AND `TableName` = @t
+          AND `ColumnName` = @c
+          AND `PropertyName` = @prop
+        LIMIT 1;";
+
+                using var cmd = CreateCommand(cn, readSql);
+
+                AddCommandParameter(cmd, "@type", targetType);
+                AddCommandParameter(cmd, "@s", cn.Database);
+                AddCommandParameter(cmd, "@t", physicalTable);
+                AddCommandParameter(cmd, "@c", colKey);
+                AddCommandParameter(cmd, "@prop", propName);
+
+                var obj = cmd.ExecuteScalar();
+
+                return obj == null || obj == DBNull.Value
+                    ? null
+                    : obj;
             }
             else
             {
@@ -972,6 +1250,216 @@ ORDER BY ordinal_position;"))
                 }
             }
         }
+        else if (SqlType == SqlType.MySql)
+        {
+            EnsureMetadataTableExists(
+    cn,
+    sqlType: SqlType,
+    schema: Schema);
+
+            var metaDict =
+                new Dictionary<string, Dictionary<string, string>>(
+                    StringComparer.OrdinalIgnoreCase);
+
+            using (var metaCmd = CreateCommand(cn, @"
+    SELECT
+        `ColumnName`,
+        `PropertyName`,
+        `PropertyValue`
+    FROM `__Aarohi_Metadata`
+    WHERE `TargetType` = 'COLUMN'
+      AND `SchemaName` = @s
+      AND `TableName` = @t;"))
+            {
+                AddCommandParameter(metaCmd, "@s", cn.Database);
+                AddCommandParameter(metaCmd, "@t", physicalTable);
+
+                using var rdMeta = metaCmd.ExecuteReader();
+
+                while (rdMeta.Read())
+                {
+                    var col = rdMeta["ColumnName"]?.ToString() ?? "";
+                    var prop = rdMeta["PropertyName"]?.ToString() ?? "";
+                    var val = rdMeta["PropertyValue"]?.ToString() ?? "";
+
+                    if (!metaDict.TryGetValue(col, out var props))
+                    {
+                        props = new Dictionary<string, string>(
+                            StringComparer.OrdinalIgnoreCase);
+
+                        metaDict[col] = props;
+                    }
+
+                    props[prop] = val;
+                }
+            }
+            const string sql = @"
+        SELECT
+            c.COLUMN_NAME,
+            c.DATA_TYPE,
+            c.CHARACTER_MAXIMUM_LENGTH,
+            c.NUMERIC_PRECISION,
+            c.NUMERIC_SCALE,
+            c.IS_NULLABLE,
+            c.COLUMN_DEFAULT,
+            c.COLUMN_KEY,
+            c.EXTRA,
+            k.CONSTRAINT_NAME,
+            k.REFERENCED_TABLE_NAME,
+            k.REFERENCED_COLUMN_NAME
+        FROM information_schema.COLUMNS c
+        LEFT JOIN information_schema.KEY_COLUMN_USAGE k
+            ON k.TABLE_SCHEMA = c.TABLE_SCHEMA
+            AND k.TABLE_NAME = c.TABLE_NAME
+            AND k.COLUMN_NAME = c.COLUMN_NAME
+            AND k.REFERENCED_TABLE_NAME IS NOT NULL
+        WHERE c.TABLE_SCHEMA = @s
+            AND c.TABLE_NAME = @t
+        ORDER BY c.ORDINAL_POSITION;";
+
+            using var cmd = CreateCommand(cn, sql);
+
+            AddCommandParameter(cmd, "@s", cn.Database);
+            AddCommandParameter(cmd, "@t", physicalTable);
+
+            using var rd = cmd.ExecuteReader();
+
+            while (rd.Read())
+            {
+                var ci = new ColumnInfo
+                {
+                    ParentTable = physicalTable,
+
+                    Name = rd["COLUMN_NAME"].ToString() ?? "",
+
+                    DataType = rd["DATA_TYPE"].ToString() ?? "",
+
+                    MaxLength =
+                        rd["CHARACTER_MAXIMUM_LENGTH"] == DBNull.Value
+                            ? (short)0
+                            : (short)Math.Min(
+                                Convert.ToInt64(
+                                    rd["CHARACTER_MAXIMUM_LENGTH"]),
+                                short.MaxValue),
+
+                    Precision =
+                        rd["NUMERIC_PRECISION"] == DBNull.Value
+                            ? (byte)0
+                            : Convert.ToByte(rd["NUMERIC_PRECISION"]),
+
+                    Scale =
+                        rd["NUMERIC_SCALE"] == DBNull.Value
+                            ? (byte)0
+                            : Convert.ToByte(rd["NUMERIC_SCALE"]),
+
+                    Nullable = string.Equals(
+                        rd["IS_NULLABLE"].ToString(),
+                        "YES",
+                        StringComparison.OrdinalIgnoreCase),
+
+                    Identity = (rd["EXTRA"].ToString() ?? "")
+                        .Contains(
+                            "auto_increment",
+                            StringComparison.OrdinalIgnoreCase),
+
+                    IsPrimaryKey = string.Equals(
+                        rd["COLUMN_KEY"].ToString(),
+                        "PRI",
+                        StringComparison.OrdinalIgnoreCase),
+
+                    IsForeignKey =
+                        rd["REFERENCED_TABLE_NAME"] != DBNull.Value,
+
+                    ForeignKeyName =
+                        rd["CONSTRAINT_NAME"] as string,
+
+                    ReferencedTable =
+                        rd["REFERENCED_TABLE_NAME"] as string,
+
+                    ReferencedColumn =
+                        rd["REFERENCED_COLUMN_NAME"] as string,
+
+                    DefaultSql =
+                        rd["COLUMN_DEFAULT"] == DBNull.Value
+                            ? null
+                            : rd["COLUMN_DEFAULT"].ToString(),
+
+                    Unit = ""
+                };
+                if (metaDict.TryGetValue(ci.Name, out var props))
+                {
+                    if (props.TryGetValue("DisplayName", out var dn))
+                        ci.DisplayName = dn;
+
+                    if (props.TryGetValue("Description", out var desc))
+                        ci.Description = desc;
+
+                    if (props.TryGetValue("DefaultUnit", out var du))
+                        ci.DefaultUnit = du;
+
+                    if (props.TryGetValue("InputUnit", out var iu))
+                        ci.InputUnit = iu;
+
+                    if (props.TryGetValue("LastUsedUnit", out var lu))
+                        ci.LastUsedUnit = lu;
+
+                    if (props.TryGetValue("ShowUnit", out var su))
+                        ci.ShowUnit = su;
+
+                    if (props.TryGetValue("ReportUnit", out var ru))
+                        ci.ReportUnit = ru;
+
+                    if (props.TryGetValue("Format", out var fmt))
+                        ci.Format = fmt;
+
+                    if (props.TryGetValue("Parameter", out var param))
+                        ci.Parameter = param;
+
+                    if (props.TryGetValue("Group", out var grp))
+                        ci.Group = grp;
+
+                    if (props.TryGetValue("SoftName", out var sn) ||
+                        props.TryGetValue("AddedFromSoftware", out sn))
+                        ci.SoftName = sn;
+
+                    if (props.TryGetValue("Options", out var optStr))
+                    {
+                        ci.Options = ParseOptionsExtendedProperty(optStr);
+                        ci.HasOptions = (ci.Options?.Length ?? 0) >= 2;
+                    }
+
+                    if (props.TryGetValue("Order", out var ordStr) &&
+                        int.TryParse(ordStr, out var ord))
+                    {
+                        ci.Order = ord;
+                    }
+
+                    if (props.TryGetValue("DatagridShow", out var dgShow))
+                        ci.DatagridShow = ParseMetadataBoolean(dgShow);
+
+                    if (props.TryGetValue("ShowInOnePhase", out var s1p))
+                        ci.ShowInOnePhase = ParseMetadataBoolean(s1p);
+
+                    if (props.TryGetValue("ShowInThreePhase", out var s3p))
+                        ci.ShowInThreePhase = ParseMetadataBoolean(s3p);
+
+                    if (props.TryGetValue("HideInCrudForm", out var hideCrud))
+                        ci.HideInCrudForm = ParseMetadataBoolean(hideCrud);
+
+                    if (props.TryGetValue("Visible", out var vis))
+                        ci.Visible = ParseMetadataBoolean(vis);
+
+                    foreach (var kvp in props)
+                    {
+                        ci.CustomProperties[kvp.Key] = kvp.Value;
+                    }
+                }
+
+                ci.DefaultValue = TryParseDefaultValue(ci.DefaultSql);
+
+                list.Add(ci);
+            }
+        }
         else
         {
             const string sql = @"
@@ -1163,6 +1651,22 @@ ORDER BY c.column_id;";
         extras["cache"] = "miss";
         return ordered;
     });
+
+        private static bool ParseMetadataBoolean(string? value)
+        {
+            return string.Equals(
+                       value?.Trim(),
+                       "1",
+                       StringComparison.OrdinalIgnoreCase)
+                || string.Equals(
+                       value?.Trim(),
+                       "true",
+                       StringComparison.OrdinalIgnoreCase)
+                || string.Equals(
+                       value?.Trim(),
+                       "yes",
+                       StringComparison.OrdinalIgnoreCase);
+        }
 
         /// <summary>
         /// Invalidates this table's cached column metadata and reloads it from
