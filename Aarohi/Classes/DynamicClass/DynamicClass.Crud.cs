@@ -140,6 +140,16 @@ namespace Aarohi.Classes
                     ? $" RETURNING {QSafe(physicalKeyColumn)};"
                     : "";
             }
+            else if (SqlType == SqlType.MySql)
+            {
+                identitySql = infos.Any(c =>
+                    c.Identity &&
+                    c.Name.Equals(
+                        physicalKeyColumn,
+                        StringComparison.OrdinalIgnoreCase))
+                    ? "; SELECT LAST_INSERT_ID();"
+                    : "";
+            }
             else if (!string.IsNullOrWhiteSpace(physicalKeyColumn))
             {
                 identitySql = $"; IF COLUMNPROPERTY(object_id('{Schema}.{physicalTable}'), '{physicalKeyColumn}', 'IsIdentity')=1 SELECT SCOPE_IDENTITY();";
@@ -856,7 +866,7 @@ OUTPUT $action AS ActionType;";
             }
 
             var where = string.Join(" AND ", whereParts);
-            var sql = (SqlType == SqlType.Sqlite || SqlType == SqlType.PostgreSql)
+            var sql = (SqlType == SqlType.Sqlite || SqlType == SqlType.PostgreSql || SqlType == SqlType.MySql)
                 ? $"SELECT {QSafe(physicalKeyColumn)} FROM {FormatTableName()} WHERE {where} LIMIT 2;"
                 : $"SELECT TOP (2) {QSafe(physicalKeyColumn)} FROM [{Schema}].[{physicalTable}] WHERE {where};";
 
