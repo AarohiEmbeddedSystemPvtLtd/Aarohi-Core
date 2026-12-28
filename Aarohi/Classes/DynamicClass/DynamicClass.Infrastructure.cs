@@ -137,7 +137,7 @@ namespace Aarohi.Classes
             var columns = GetColumns() ?? new List<ColumnInfo>();
             var physicalKeyColumn = ResolveKeyColumnName(columns);
 
-            var sql = (SqlType == SqlType.Sqlite || SqlType == SqlType.PostgreSql)
+            var sql = (SqlType == SqlType.Sqlite || SqlType == SqlType.PostgreSql || SqlType == SqlType.MySql)
                 ? $"SELECT * FROM {FormatTableName()} WHERE {QSafe(physicalKeyColumn)} = @k LIMIT 1"
                 : $"SELECT TOP (1) * FROM [{Schema}].[{physicalTable}] WHERE {QSafe(physicalKeyColumn)} = @k";
 
@@ -415,20 +415,66 @@ namespace Aarohi.Classes
 
         public string FormatTableName() => FormatTableName(Schema, ResolveTableName(), SqlType);
 
-        public static string ResolveSchema(string? schema, SqlType sqlType)
+        //public static string ResolveSchema(string? schema, SqlType sqlType)
+        //{
+        //    if (sqlType == SqlType.PostgreSql)
+        //    {
+        //        if (string.IsNullOrWhiteSpace(schema) || schema.Equals("dbo", StringComparison.OrdinalIgnoreCase) || schema.Equals("main", StringComparison.OrdinalIgnoreCase))
+        //            return "public";
+        //        return schema;
+        //    }
+        //    if (sqlType == SqlType.Sqlite)
+        //    {
+        //        return "main";
+        //    }
+        //    return string.IsNullOrWhiteSpace(schema) ? "dbo" : schema;
+        //}
+
+        public static string ResolveSchema(
+            string? schema,
+            SqlType sqlType)
         {
-            if (sqlType == SqlType.PostgreSql)
-            {
-                if (string.IsNullOrWhiteSpace(schema) || schema.Equals("dbo", StringComparison.OrdinalIgnoreCase) || schema.Equals("main", StringComparison.OrdinalIgnoreCase))
-                    return "public";
-                return schema;
-            }
-            if (sqlType == SqlType.Sqlite)
-            {
-                return "main";
-            }
-            return string.IsNullOrWhiteSpace(schema) ? "dbo" : schema;
+            return ResolveSchema(schema, sqlType, null);
         }
+
+        public static string ResolveSchema(
+            string? schema,
+            SqlType sqlType,
+            string? databaseName)
+        {
+            bool isDefaultSchema =
+                string.IsNullOrWhiteSpace(schema) ||
+                schema.Equals("dbo",
+                    StringComparison.OrdinalIgnoreCase);
+
+            switch (sqlType)
+            {
+                case SqlType.Sqlite:
+                    return "main";
+
+                case SqlType.PostgreSql:
+                    return isDefaultSchema ||
+                           string.Equals(schema, "main",
+                               StringComparison.OrdinalIgnoreCase)
+                        ? "public"
+                        : schema!;
+
+                case SqlType.MySql:
+                    return isDefaultSchema
+                        ? databaseName ?? string.Empty
+                        : schema!;
+
+                case SqlType.SqlServer:
+                    return string.IsNullOrWhiteSpace(schema)
+                        ? "dbo"
+                        : schema;
+
+                default:
+                    throw new NotSupportedException(
+                        $"Unsupported database engine: {sqlType}");
+            }
+        }
+
 
         public static string FormatTableName(string schema, string table, SqlType sqlType)
         {
@@ -537,6 +583,27 @@ namespace Aarohi.Classes
                 AddCommandParameter(cmd, "@t", table);
                 return Convert.ToInt32(cmd.ExecuteScalar()) == 1;
             }
+            else if (sqlType == SqlType.MySql)
+            {
+                var s = string.IsNullOrWhiteSpace(schema) ||
+                        schema.Equals("dbo",
+                            StringComparison.OrdinalIgnoreCase)
+                    ? cn.Database
+                    : schema;
+
+                using var cmd = CreateCommand(cn,
+                    @"SELECT CASE WHEN EXISTS(
+                SELECT 1 FROM information_schema.TABLES
+                WHERE TABLE_SCHEMA = @s 
+                AND TABLE_NAME = @t
+                AND TABLE_TYPE = 'BASE TABLE'
+            ) THEN 1 ELSE 0 END", tx);
+
+                AddCommandParameter(cmd, "@s", s);
+                AddCommandParameter(cmd, "@t", table);
+
+                return Convert.ToInt32(cmd.ExecuteScalar()) == 1;
+            }
             else
             {
                 using var cmd = CreateCommand(cn,
@@ -591,6 +658,45 @@ namespace Aarohi.Classes
                 using var cmd = CreateCommand(cn, sql, tx);
                 cmd.ExecuteNonQuery();
             }
+
+            else if (sqlType == SqlType.MySql)
+            {
+                var pk = spec.Values.FirstOrDefault(x => x.PrimaryKey)
+                         ?? (spec.TryGetValue(pkName, out var d) ? d : null);
+
+                var defs = spec.Values.Select(c =>
+                {
+                    string columnName = QuoteIdent(c.Name, sqlType);
+
+                    string dataType = MapSqlTypeToMySql(c.SqlType);
+
+                    string identity = c.Identity
+                        ? " AUTO_INCREMENT"
+                        : "";
+
+                    string nullable = c == pk || c.Identity
+                        ? " NOT NULL"
+                        : c.Nullable ? " NULL" : " NOT NULL";
+
+                    return $"{columnName} {dataType}{nullable}{identity}";
+                });
+
+                string pkSql = pk == null
+                    ? ""
+                    : $", PRIMARY KEY ({QuoteIdent(pk.Name, sqlType)})";
+
+                string tableName = FormatTableName(
+                    schema, table, sqlType);
+
+                string sql =
+                    $"CREATE TABLE {tableName} " +
+                    $"(\n  {string.Join(",\n  ", defs)}{pkSql}\n);";
+
+                using var cmd = CreateCommand(cn, sql, tx);
+
+                cmd.ExecuteNonQuery();
+            }
+
             else
             {
                 var defs = spec.Values.Select(c =>
@@ -603,6 +709,122 @@ namespace Aarohi.Classes
                 using var cmd = CreateCommand(cn, sql, tx);
                 cmd.ExecuteNonQuery();
             }
+        }
+
+
+        private static string MapSqlTypeToMySql(string sqlType)
+        {
+            if (string.IsNullOrWhiteSpace(sqlType))
+                return "TEXT";
+
+            var lower = sqlType.Trim().ToLowerInvariant();
+
+            if (lower == "int" || lower == "integer")
+                return "INT";
+
+            if (lower == "bigint")
+                return "BIGINT";
+
+            if (lower == "smallint")
+                return "SMALLINT";
+
+            if (lower == "tinyint")
+                return "TINYINT UNSIGNED";
+
+            if (lower == "bit" ||
+                lower == "bool" ||
+                lower == "boolean")
+                return "BOOLEAN";
+
+            if (lower.StartsWith("decimal") ||
+                lower.StartsWith("numeric"))
+                return lower.ToUpperInvariant();
+
+            if (lower == "money")
+                return "DECIMAL(19,4)";
+
+            if (lower == "smallmoney")
+                return "DECIMAL(10,4)";
+
+            if (lower.StartsWith("float") ||
+                lower == "double")
+                return "DOUBLE";
+
+            if (lower == "real")
+                return "FLOAT";
+
+
+            if (lower.StartsWith("datetime2") ||
+                lower.StartsWith("datetime") ||
+                lower == "smalldatetime")
+                return "DATETIME";
+
+
+            if (lower == "date")
+                return "DATE";
+
+
+            if (lower.StartsWith("time") &&
+                !lower.StartsWith("timestamp"))
+                return "TIME";
+
+
+            if (lower == "uniqueidentifier" ||
+                lower == "uuid")
+                return "CHAR(36)";
+
+            if (lower.StartsWith("nvarchar") ||
+                lower.StartsWith("varchar"))
+            {
+                if (lower.Contains("max"))
+                    return "LONGTEXT";
+
+                if (lower.Contains("("))
+                    return lower.Replace("nvarchar", "varchar")
+                                .ToUpperInvariant();
+
+                return "VARCHAR(255)";
+            }
+
+            if (lower.StartsWith("nchar") ||
+                lower.StartsWith("char"))
+            {
+                if (lower.Contains("("))
+                    return lower.Replace("nchar", "char")
+                                .ToUpperInvariant();
+
+                return "CHAR(1)";
+            }
+
+            if (lower.StartsWith("varbinary"))
+            {
+                if (lower.Contains("max"))
+                    return "LONGBLOB";
+
+                return lower.Contains("(")
+                    ? lower.ToUpperInvariant()
+                    : "VARBINARY(255)";
+            }
+
+            if (lower.StartsWith("binary"))
+                return lower.Contains("(")
+                    ? lower.ToUpperInvariant()
+                    : "BINARY(1)";
+
+            if (lower == "image")
+                return "LONGBLOB";
+
+            if (lower == "ntext" || lower == "xml")
+                return "LONGTEXT";
+
+            if (lower == "timestamp" ||
+                lower == "rowversion")
+            {
+                throw new NotSupportedException(
+                    "SQL Server rowversion requires explicit MySQL mapping.");
+            }
+
+            return sqlType;
         }
 
         private static string MapSqlTypeToSqlite(string sqlType)
@@ -651,75 +873,261 @@ namespace Aarohi.Classes
             return sqlType;
         }
 
-        private static void EnsureColumnsInternal(DbConnection cn, DbTransaction? tx, string schema, string table, Dictionary<string, ColumnDef> spec, SqlType sqlType)
+        //private static void EnsureColumnsInternal(DbConnection cn, DbTransaction? tx, string schema, string table, Dictionary<string, ColumnDef> spec, SqlType sqlType)
+        //{
+        //    foreach (var kv in spec)
+        //    {
+        //        var c = kv.Value; c.Validate();
+
+        //        if (sqlType == SqlType.Sqlite)
+        //        {
+        //            bool exists = false;
+        //            using (var pragmaCmd = CreateCommand(cn, $"PRAGMA table_info(\"{table}\");", tx))
+        //            using (var rd = pragmaCmd.ExecuteReader())
+        //            {
+        //                while (rd.Read())
+        //                {
+        //                    var colName = rd["name"]?.ToString();
+        //                    if (string.Equals(colName, c.Name, StringComparison.OrdinalIgnoreCase))
+        //                    {
+        //                        exists = true;
+        //                        break;
+        //                    }
+        //                }
+        //            }
+
+        //            if (!exists)
+        //            {
+        //                var addSql = $"ALTER TABLE \"{table}\" ADD COLUMN \"{c.Name}\" {MapSqlTypeToSqlite(c.SqlType)} NULL;";
+        //                using var add = CreateCommand(cn, addSql, tx);
+        //                add.ExecuteNonQuery();
+        //            }
+        //        }
+        //        else if (sqlType == SqlType.PostgreSql)
+        //        {
+        //            var s = ResolveSchema(schema, sqlType);
+        //            bool exists = false;
+        //            using (var chk = CreateCommand(cn, "SELECT 1 FROM information_schema.columns WHERE table_schema=@s AND table_name=@t AND column_name=@c", tx))
+        //            {
+        //                AddCommandParameter(chk, "@s", s);
+        //                AddCommandParameter(chk, "@t", table);
+        //                AddCommandParameter(chk, "@c", c.Name);
+        //                using var rd = chk.ExecuteReader();
+        //                exists = rd.Read();
+        //            }
+
+        //            if (!exists)
+        //            {
+        //                var addSql = $"ALTER TABLE \"{s}\".\"{table}\" ADD COLUMN \"{c.Name}\" {MapSqlTypeToPostgreSql(c.SqlType)} NULL;";
+        //                using var add = CreateCommand(cn, addSql, tx);
+        //                add.ExecuteNonQuery();
+        //            }
+        //        }
+        //        else if (sqlType == SqlType.MySql)
+        //        {
+        //            var s = string.IsNullOrWhiteSpace(schema) ||
+        //                    schema.Equals(
+        //                        "dbo",
+        //                        StringComparison.OrdinalIgnoreCase)
+        //                ? cn.Database
+        //                : schema;
+
+        //            bool exists;
+
+        //            using (var chk = CreateCommand(cn,
+        //                @"SELECT 1
+        //          FROM information_schema.COLUMNS
+        //          WHERE TABLE_SCHEMA = @s
+        //            AND TABLE_NAME = @t
+        //            AND COLUMN_NAME = @c;", tx))
+        //            {
+        //                AddCommandParameter(chk, "@s", s);
+        //                AddCommandParameter(chk, "@t", table);
+        //                AddCommandParameter(chk, "@c", c.Name);
+
+        //                using var rd = chk.ExecuteReader();
+
+        //                exists = rd.Read();
+        //            }
+
+        //            if (!exists)
+        //            {
+        //                string tableName =
+        //                    FormatTableName(s, table, sqlType);
+
+        //                string columnName =
+        //                    QuoteIdent(c.Name, sqlType);
+
+        //                string dataType =
+        //                    MapSqlTypeToMySql(c.SqlType);
+
+        //                // Identity and primary-key migrations require
+        //                // explicit key and existing-data validation.
+        //                if (c.Identity || c.PrimaryKey)
+        //                {
+        //                    throw new NotSupportedException(
+        //                        $"Cannot automatically add identity or " +
+        //                        $"primary-key column '{c.Name}' " +
+        //                        $"to existing MySQL table '{table}'.");
+        //                }
+
+        //                string nullable = c.Nullable
+        //                    ? "NULL"
+        //                    : "NOT NULL";
+
+        //                string addSql =
+        //                    $"ALTER TABLE {tableName} " +
+        //                    $"ADD COLUMN {columnName} " +
+        //                    $"{dataType} {nullable};";
+
+        //                using var add =
+        //                    CreateCommand(cn, addSql, tx);
+
+        //                add.ExecuteNonQuery();
+        //            }
+        //        }
+        //        else
+        //        {
+        //            using var check = CreateCommand(cn, "SELECT 1 WHERE COL_LENGTH(@f,@c) IS NOT NULL", tx);
+        //            AddCommandParameter(check, "@f", $"{schema}.{table}");
+        //            AddCommandParameter(check, "@c", c.Name);
+        //            var exists = false;
+        //            using (var rd = check.ExecuteReader()) { exists = rd.Read(); }
+
+        //            if (!exists)
+        //            {
+        //                using var add = CreateCommand(cn,
+        //                    $"ALTER TABLE [{schema}].[{table}] ADD [{c.Name}] {c.SqlType}{(c.Identity ? " IDENTITY(1,1)" : "")} {(c.Nullable ? "NULL" : "NOT NULL")};",
+        //                    tx);
+        //                add.ExecuteNonQuery();
+        //            }
+        //        }
+        //    }
+        //}
+        private static void EnsureColumnsInternal(
+    DbConnection cn,
+    DbTransaction? tx,
+    string schema,
+    string table,
+    Dictionary<string, ColumnDef> spec,
+    SqlType sqlType)
         {
-            foreach (var kv in spec)
+            EnsureIdent(table);
+
+            foreach (var column in spec.Values)
             {
-                var c = kv.Value; c.Validate();
+                column.Validate();
+                EnsureIdent(column.Name);
+            }
 
-                if (sqlType == SqlType.Sqlite)
+            var existingColumns = new HashSet<string>(
+                StringComparer.OrdinalIgnoreCase);
+
+            string resolvedSchema = ResolveSchema(
+                schema, sqlType, cn.Database);
+
+            string query = sqlType switch
+            {
+                SqlType.Sqlite =>
+                    $"PRAGMA table_info({QuoteIdent(table, sqlType)});",
+
+                SqlType.PostgreSql =>
+                    @"SELECT column_name
+              FROM information_schema.columns
+              WHERE table_schema = @s
+              AND table_name = @t;",
+
+                SqlType.MySql =>
+                    @"SELECT COLUMN_NAME
+              FROM information_schema.COLUMNS
+              WHERE TABLE_SCHEMA = @s
+              AND TABLE_NAME = @t;",
+
+                SqlType.SqlServer =>
+                    @"SELECT c.name
+              FROM sys.columns c
+              INNER JOIN sys.tables t
+                  ON c.object_id = t.object_id
+              INNER JOIN sys.schemas s
+                  ON t.schema_id = s.schema_id
+              WHERE s.name = @s
+              AND t.name = @t;",
+
+                _ => throw new NotSupportedException(
+                    $"Unsupported database engine: {sqlType}")
+            };
+
+            // Read existing columns only once.
+            using (var cmd = CreateCommand(cn, query, tx))
+            {
+                if (sqlType != SqlType.Sqlite)
                 {
-                    bool exists = false;
-                    using (var pragmaCmd = CreateCommand(cn, $"PRAGMA table_info(\"{table}\");", tx))
-                    using (var rd = pragmaCmd.ExecuteReader())
-                    {
-                        while (rd.Read())
-                        {
-                            var colName = rd["name"]?.ToString();
-                            if (string.Equals(colName, c.Name, StringComparison.OrdinalIgnoreCase))
-                            {
-                                exists = true;
-                                break;
-                            }
-                        }
-                    }
-
-                    if (!exists)
-                    {
-                        var addSql = $"ALTER TABLE \"{table}\" ADD COLUMN \"{c.Name}\" {MapSqlTypeToSqlite(c.SqlType)} NULL;";
-                        using var add = CreateCommand(cn, addSql, tx);
-                        add.ExecuteNonQuery();
-                    }
+                    AddCommandParameter(cmd, "@s", resolvedSchema);
+                    AddCommandParameter(cmd, "@t", table);
                 }
-                else if (sqlType == SqlType.PostgreSql)
-                {
-                    var s = ResolveSchema(schema, sqlType);
-                    bool exists = false;
-                    using (var chk = CreateCommand(cn, "SELECT 1 FROM information_schema.columns WHERE table_schema=@s AND table_name=@t AND column_name=@c", tx))
-                    {
-                        AddCommandParameter(chk, "@s", s);
-                        AddCommandParameter(chk, "@t", table);
-                        AddCommandParameter(chk, "@c", c.Name);
-                        using var rd = chk.ExecuteReader();
-                        exists = rd.Read();
-                    }
 
-                    if (!exists)
-                    {
-                        var addSql = $"ALTER TABLE \"{s}\".\"{table}\" ADD COLUMN \"{c.Name}\" {MapSqlTypeToPostgreSql(c.SqlType)} NULL;";
-                        using var add = CreateCommand(cn, addSql, tx);
-                        add.ExecuteNonQuery();
-                    }
-                }
-                else
-                {
-                    using var check = CreateCommand(cn, "SELECT 1 WHERE COL_LENGTH(@f,@c) IS NOT NULL", tx);
-                    AddCommandParameter(check, "@f", $"{schema}.{table}");
-                    AddCommandParameter(check, "@c", c.Name);
-                    var exists = false;
-                    using (var rd = check.ExecuteReader()) { exists = rd.Read(); }
+                using var reader = cmd.ExecuteReader();
 
-                    if (!exists)
-                    {
-                        using var add = CreateCommand(cn,
-                            $"ALTER TABLE [{schema}].[{table}] ADD [{c.Name}] {c.SqlType}{(c.Identity ? " IDENTITY(1,1)" : "")} {(c.Nullable ? "NULL" : "NOT NULL")};",
-                            tx);
-                        add.ExecuteNonQuery();
-                    }
+                while (reader.Read())
+                {
+                    string? columnName = sqlType == SqlType.Sqlite
+                        ? reader["name"]?.ToString()
+                        : reader.GetValue(0)?.ToString();
+
+                    if (!string.IsNullOrWhiteSpace(columnName))
+                        existingColumns.Add(columnName);
                 }
             }
-        }
 
+            string tableName = FormatTableName(
+                resolvedSchema, table, sqlType);
+
+            foreach (var c in spec.Values)
+            {
+                if (existingColumns.Contains(c.Name))
+                    continue;
+
+                string columnName = QuoteIdent(c.Name, sqlType);
+
+                string addSql = sqlType switch
+                {
+                    SqlType.Sqlite =>
+                        $"ALTER TABLE {tableName} " +
+                        $"ADD COLUMN {columnName} " +
+                        $"{MapSqlTypeToSqlite(c.SqlType)} NULL;",
+
+                    SqlType.PostgreSql =>
+                        $"ALTER TABLE {tableName} " +
+                        $"ADD COLUMN {columnName} " +
+                        $"{MapSqlTypeToPostgreSql(c.SqlType)} NULL;",
+
+                    SqlType.MySql =>
+                        c.Identity || c.PrimaryKey
+                            ? throw new NotSupportedException(
+                                $"Cannot automatically add identity or " +
+                                $"primary-key column '{c.Name}' " +
+                                $"to existing MySQL table '{table}'.")
+                            : $"ALTER TABLE {tableName} " +
+                              $"ADD COLUMN {columnName} " +
+                              $"{MapSqlTypeToMySql(c.SqlType)} " +
+                              $"{(c.Nullable ? "NULL" : "NOT NULL")};",
+
+                    SqlType.SqlServer =>
+                        $"ALTER TABLE {tableName} " +
+                        $"ADD {columnName} {c.SqlType}" +
+                        $"{(c.Identity ? " IDENTITY(1,1)" : "")} " +
+                        $"{(c.Nullable ? "NULL" : "NOT NULL")};",
+
+                    _ => throw new NotSupportedException(
+                        $"Unsupported database engine: {sqlType}")
+                };
+
+                using var add = CreateCommand(cn, addSql, tx);
+                add.ExecuteNonQuery();
+
+                existingColumns.Add(c.Name);
+            }
+        }
         private static bool IsEmptyKey(object? keyVal)
         {
             if (keyVal is null || keyVal == DBNull.Value) return true;

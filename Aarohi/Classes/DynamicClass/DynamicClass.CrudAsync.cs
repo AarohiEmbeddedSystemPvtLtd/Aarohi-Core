@@ -53,6 +53,16 @@ namespace Aarohi.Classes
                         ? $" RETURNING {QSafe(physicalKeyColumn)};"
                         : "";
                 }
+                else if (SqlType == SqlType.MySql)
+                {
+                    identitySql = columns.Any(c =>
+                        c.Identity &&
+                        c.Name.Equals(
+                            physicalKeyColumn,
+                            StringComparison.OrdinalIgnoreCase))
+                        ? "; SELECT LAST_INSERT_ID();"
+                        : "";
+                }
                 else if (!string.IsNullOrWhiteSpace(physicalKeyColumn))
                 {
                     identitySql = $"; IF COLUMNPROPERTY(object_id('{Schema}.{physicalTable}'), '{physicalKeyColumn}', 'IsIdentity')=1 SELECT SCOPE_IDENTITY();";
@@ -527,7 +537,7 @@ namespace Aarohi.Classes
             var columns = GetColumns() ?? new List<ColumnInfo>();
             var physicalKeyColumn = ResolveKeyColumnName(columns);
 
-            var sql = (SqlType == SqlType.Sqlite || SqlType == SqlType.PostgreSql)
+            var sql = (SqlType == SqlType.Sqlite || SqlType == SqlType.PostgreSql || SqlType == SqlType.MySql)
                 ? $"SELECT * FROM {FormatTableName()} WHERE {QSafe(physicalKeyColumn)} = @k LIMIT 1"
                 : $"SELECT TOP (1) * FROM [{Schema}].[{physicalTable}] WHERE {Q(physicalKeyColumn)} = @k";
 
@@ -563,7 +573,7 @@ namespace Aarohi.Classes
             }
 
             var where = string.Join(" AND ", whereParts);
-            var sql = (SqlType == SqlType.Sqlite || SqlType == SqlType.PostgreSql)
+            var sql = (SqlType == SqlType.Sqlite || SqlType == SqlType.PostgreSql || SqlType == SqlType.MySql)
                 ? $"SELECT {QSafe(physicalKeyColumn)} FROM {FormatTableName()} WHERE {where} LIMIT 2;"
                 : $"SELECT TOP (2) {Q(physicalKeyColumn)} FROM [{Schema}].[{physicalTable}] WHERE {where};";
 

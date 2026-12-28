@@ -9,6 +9,7 @@ using System.Text.RegularExpressions;
 using Microsoft.Data.SqlClient;
 using Microsoft.Data.Sqlite;
 using Npgsql;
+using MySqlConnector;
 
 namespace Aarohi.Classes;
 
@@ -59,8 +60,129 @@ public static class DynamicDatabaseTable
             SqlType.SqlServer => new SqlConnection(connectionString),
             SqlType.Sqlite => new SqliteConnection(connectionString),
             SqlType.PostgreSql => new NpgsqlConnection(connectionString),
+            SqlType.MySql => new MySqlConnection(connectionString),
             _ => throw new NotSupportedException($"Default connection factory for SqlType.{sqlType} is not registered. Set DynamicDatabaseTable.ConnectionFactory.")
         };
+    }
+
+    /// <summary>Unified provisioning. Existing databases can skip schema synchronization.
+    /// Uses provider pooling and preserves existing schema and metadata behavior.</summary>
+    public static bool EnsureDatabaseFast(
+     SqlType sqlType,
+     string databaseNameOrPath,
+     string? connectionString = null,
+     string? schema = null,
+     Assembly? targetAssembly = null,
+     string? targetNamespace = null,
+     bool forceSyncTablesIfDbExists = false)
+    {
+        targetAssembly ??=
+            Assembly.GetEntryAssembly() ??
+            Assembly.GetCallingAssembly();
+
+        bool result;
+
+        var stopwatch =
+            System.Diagnostics.Stopwatch.StartNew();
+
+        switch (sqlType)
+        {
+            case SqlType.Sqlite:
+
+                var (path, cs) = ResolveSqliteTarget(
+                    databaseNameOrPath,
+                    connectionString);
+
+                var builder =
+                    new SqliteConnectionStringBuilder(cs)
+                    {
+                        ForeignKeys = true
+                    };
+
+                if (!File.Exists(path))
+                {
+                    // Use original optimized SQLite creation.
+                    result = EnsureSqliteDatabaseFast(
+                        builder.ConnectionString,
+                        targetAssembly,
+                        targetNamespace,
+                        forceSyncTablesIfDbExists);
+                }
+                else
+                {
+                    // Preserve durability for existing databases.
+                    result = EnsureDatabase(
+                        sqlType,
+                        path,
+                        builder.ConnectionString,
+                        schema,
+                        targetAssembly,
+                        targetNamespace,
+                        forceSyncTablesIfDbExists);
+                }
+
+                break;
+
+            case SqlType.SqlServer:
+
+            case SqlType.PostgreSql:
+
+            case SqlType.MySql:
+
+                result = EnsureDatabase(
+                    sqlType,
+                    databaseNameOrPath,
+                    connectionString,
+                    schema,
+                    targetAssembly,
+                    targetNamespace,
+                    forceSyncTablesIfDbExists);
+
+                break;
+
+            default:
+
+                throw new NotSupportedException(
+                    $"Unsupported database engine: {sqlType}");
+        }
+
+        if (!result)
+            return false;
+
+        System.Diagnostics.Debug.WriteLine(
+            $"{sqlType} database provisioning: " +
+            $"{stopwatch.Elapsed.TotalSeconds:F2} seconds");
+
+        ConnectExistingDatabase(
+            sqlType,
+            ConnectionString);
+
+        stopwatch.Stop();
+
+        System.Diagnostics.Debug.WriteLine(
+            $"{sqlType} total initialization: " +
+            $"{stopwatch.Elapsed.TotalSeconds:F2} seconds");
+
+        return true;
+    }
+
+    public static void ConnectExistingDatabase(SqlType sqlType, string connectionString)
+    {
+        if (string.IsNullOrWhiteSpace(connectionString))
+            throw new ArgumentException("Connection string is required.", nameof(connectionString));
+        if (sqlType == SqlType.Sqlite)
+            connectionString = new SqliteConnectionStringBuilder(connectionString)
+            { Mode = SqliteOpenMode.ReadWrite, ForeignKeys = true }.ConnectionString;
+        using (var cn = CreateConnection(sqlType, connectionString))
+        {
+            cn.Open();
+            using var cmd = cn.CreateCommand();
+            cmd.CommandText = "SELECT 1;";
+            cmd.ExecuteScalar();
+        }
+        DefaultSqlType = sqlType;
+        ConnectionString = connectionString;
+        DynamicClass.ConfigureDefault(sqlType, () => CreateConnection(sqlType, connectionString));
     }
 
     #region EnsureDatabase
@@ -367,6 +489,9 @@ public static class DynamicDatabaseTable
             bool exists = Convert.ToInt32(checkCmd.ExecuteScalar()) > 0;
             var targetCsb = new NpgsqlConnectionStringBuilder(serverConnStr) { Database = databaseName };
             ConnectionString = targetCsb.ConnectionString;
+            string targetConnectionString = ConnectionString;
+            DynamicClass.ConfigureDefault(SqlType.PostgreSql,
+                () => CreateConnection(SqlType.PostgreSql, targetConnectionString));
 
             if (!exists)
             {
@@ -396,31 +521,36 @@ public static class DynamicDatabaseTable
         if (string.IsNullOrWhiteSpace(serverConnStr))
             throw new ArgumentException("A connection string is required for MySQL database discovery.", nameof(connectionString));
 
-        using (var conn = CreateConnection(SqlType.MySql, serverConnStr))
+        var serverBuilder = new MySqlConnectionStringBuilder(serverConnStr)
+        {
+            Database = string.Empty
+        };
+        var targetBuilder = new MySqlConnectionStringBuilder(serverConnStr)
+        {
+            Database = databaseName
+        };
+        bool exists;
+        using (var conn = new MySqlConnection(serverBuilder.ConnectionString))
         {
             conn.Open();
             using var checkCmd = conn.CreateCommand();
             checkCmd.CommandText = "SELECT COUNT(1) FROM information_schema.schemata WHERE schema_name = @dbName;";
-            var p = checkCmd.CreateParameter();
-            p.ParameterName = "@dbName";
-            p.Value = databaseName;
-            checkCmd.Parameters.Add(p);
-
-            bool exists = Convert.ToInt32(checkCmd.ExecuteScalar()) > 0;
-            ConnectionString = serverConnStr;
-
+            checkCmd.Parameters.AddWithValue("@dbName", databaseName);
+            exists = Convert.ToInt32(checkCmd.ExecuteScalar()) > 0;
             if (!exists)
             {
                 using var createCmd = conn.CreateCommand();
-                createCmd.CommandText = $"CREATE DATABASE `{databaseName}`;";
+                createCmd.CommandText = $"CREATE DATABASE IF NOT EXISTS `{databaseName}`;";
                 createCmd.ExecuteNonQuery();
-                TryToCreateTable(SqlType.MySql, ConnectionString, "dbo", targetAssembly, targetNamespace);
-            }
-            else if (forceSyncTablesIfDbExists)
-            {
-                TryToCreateTable(SqlType.MySql, ConnectionString, "dbo", targetAssembly, targetNamespace);
             }
         }
+
+        ConnectionString = targetBuilder.ConnectionString;
+        string targetConnectionString = ConnectionString;
+        DynamicClass.ConfigureDefault(SqlType.MySql,
+            () => CreateConnection(SqlType.MySql, targetConnectionString));
+        if (!exists || forceSyncTablesIfDbExists)
+            TryToCreateTable(SqlType.MySql, targetConnectionString, databaseName, targetAssembly, targetNamespace);
 
         return true;
     }
@@ -453,11 +583,22 @@ public static class DynamicDatabaseTable
                     ?? Assembly.GetCallingAssembly();
             }
         }
-        schema ??= (sqlType == SqlType.PostgreSql ? "public" : "dbo");
+        if (sqlType == SqlType.MySql)
+        {
+            schema = new MySqlConnectionStringBuilder(targetConnectionString).Database;
+            EnsureIdent(schema);
+        }
+        else if (sqlType == SqlType.PostgreSql && string.IsNullOrWhiteSpace(schema))
+            schema = "public";
+        else
+            schema ??= "dbo";
 
         // Set global default connection for DynamicClass
         DynamicClass.ConfigureDefault(sqlType, () => CreateConnection(sqlType, targetConnectionString));
 
+        string currentTable = "";
+        string currentColumn = "";
+        string operation = "Ensure schema";
         try
         {
             // 1. Ensure schema exists if applicable
@@ -470,6 +611,9 @@ public static class DynamicDatabaseTable
             foreach (Type specClass in specificationClasses)
             {
                 string tableName = specClass.GetField("Name")?.GetValue(null)?.ToString() ?? specClass.Name;
+                currentTable = tableName;
+                currentColumn = "";
+                operation = "Read table specification";
                 string tableDisplayName = specClass.GetField("DisplayName")?.GetValue(null)?.ToString() ?? specClass.Name;
                 string description = specClass.GetField("Description")?.GetValue(null)?.ToString() ?? specClass.Name;
                 string groups = specClass.GetField("Groups")?.GetValue(null)?.ToString() ?? specClass.Name;
@@ -508,15 +652,45 @@ public static class DynamicDatabaseTable
                 dc.SchemaSpec.Add(pkColumn.Name, pkDef);
 
                 // Create or verify table
+                operation = "Ensure table";
+                //dc.EnsureTable();
+                //operation = "Table metadata";
+
+                //// Set table metadata
+                //dc.SetTableDisplayName(tableDisplayName);
+                //dc.SetTableProperty("Description", description);
+                //dc.SetTableProperty("Groups", groups);
+
+                //// Set PK column extended properties
+                //currentColumn = pkColumn.Name;
+                //operation = "Primary key metadata";
+                //SetColumnMetadataProperties(dc, pkColumn);
                 dc.EnsureTable();
 
-                // Set table metadata
-                dc.SetTableDisplayName(tableDisplayName);
-                dc.SetTableProperty("Description", description);
-                dc.SetTableProperty("Groups", groups);
+                operation = "Table metadata";
+
+                // SQL Server: defer metadata until all columns exist.
+                List<(string Name, string? Column, string Value)>? metadata =
+                    sqlType == SqlType.SqlServer ? new() : null;
+
+                if (metadata != null)
+                {
+                    metadata.Add(("DisplayName", null, tableDisplayName));
+                    metadata.Add(("Description", null, description));
+                    metadata.Add(("Groups", null, groups));
+                }
+                else
+                {
+                    dc.SetTableDisplayName(tableDisplayName);
+                    dc.SetTableProperty("Description", description);
+                    dc.SetTableProperty("Groups", groups);
+                }
 
                 // Set PK column extended properties
-                SetColumnMetadataProperties(dc, pkColumn);
+                currentColumn = pkColumn.Name;
+                operation = "Primary key metadata";
+
+                SetColumnMetadataProperties(dc, pkColumn, metadata);
 
                 // Add and configure non-PK columns
                 foreach (Column column in columns)
@@ -551,43 +725,100 @@ public static class DynamicDatabaseTable
                             finalLength = column.MaxLength;
                     }
 
+                    if (sqlType == SqlType.PostgreSql || sqlType == SqlType.MySql)
+                    {
+                        targetType = NormalizeServerType(sqlType, targetType);
+                        if (targetType.Equals("TEXT", StringComparison.OrdinalIgnoreCase) ||
+                            targetType.Equals("LONGTEXT", StringComparison.OrdinalIgnoreCase) ||
+                            targetType.Equals("BYTEA", StringComparison.OrdinalIgnoreCase) ||
+                            targetType.Equals("LONGBLOB", StringComparison.OrdinalIgnoreCase))
+                            finalLength = null;
+                    }
+
                     var opt = new DynamicClass.ColumnAddOptions
                     {
                         Name = column.Name,
                         Type = targetType,
                         Nullable = column.Nullable,
                         Identity = column.Identity,
-                        DefaultSql = column.DefaultValue?.ToString(),
+                        DefaultSql = NormalizeDefault(sqlType, targetType, column.DefaultValue?.ToString()),
                         Length = finalLength,
                         Precision = !isStringColumn && column.Precision > 0 ? (int?)column.Precision : null,
                         Scale = !isStringColumn && column.Scale > 0 ? (int?)column.Scale : null
                     };
 
+                    currentColumn = column.Name;
+                    operation = "Add column";
                     dc.AddColumn(opt);
+                    operation = "Column metadata";
 
                     // Set column-level extended properties
-                    SetColumnMetadataProperties(dc, column);
+                    SetColumnMetadataProperties(dc, column,metadata);
+                }
+                if (metadata != null)
+                {
+                    currentColumn = "";
+                    operation = "Batch SQL Server metadata";
+
+                    dc.WriteSqlServerMetadataBatch(metadata);
                 }
             }
         }
         catch (Exception ex)
         {
-            throw new Exception($"Critical failure mapping metadata classes to {sqlType} tables via Reflection.", ex);
+            throw new InvalidOperationException($"{sqlType} schema synchronization failed. Schema: {schema}; Table: {currentTable}; Column: {currentColumn}; Operation: {operation}. {ex.GetBaseException().Message}", ex);
         }
     }
 
-    private static void SetColumnMetadataProperties(DynamicClass dc, Column column)
-    {
-        foreach (PropertyInfo property in column.GetType().GetProperties())
-        {
-            if (property.Name == "Name" || property.Name == "DataType")
-                continue;
+    //private static void SetColumnMetadataProperties(DynamicClass dc, Column column)
+    //{
+    //    foreach (PropertyInfo property in column.GetType().GetProperties())
+    //    {
+    //        if (property.Name == "Name" || property.Name == "DataType")
+    //            continue;
 
-            if (property.Name == "DisplayName" &&
-                !string.IsNullOrWhiteSpace(Convert.ToString(dc.ReadExtendedProperty(property.Name, column.Name))))
+    //        if (property.Name == "DisplayName" &&
+    //            !string.IsNullOrWhiteSpace(Convert.ToString(dc.ReadExtendedProperty(property.Name, column.Name))))
+    //            continue;
+
+    //        object? val = property.GetValue(column);
+    //        if (val == null)
+    //            continue;
+
+    //        string propertyValueString = val is string[] array
+    //            ? string.Join(",", array)
+    //            : val.ToString() ?? "";
+
+    //        dc.SetColumnProperty(property.Name, column.Name, propertyValueString);
+    //    }
+    //}
+    private static void SetColumnMetadataProperties(
+    DynamicClass dc,
+    Column column,
+    List<(string Name, string? Column, string Value)>?
+        metadata = null)
+    {
+        foreach (PropertyInfo property
+                 in column.GetType().GetProperties())
+        {
+            if (property.Name == "Name" ||
+                property.Name == "DataType")
+            {
                 continue;
+            }
+
+            // Preserve existing customized display names.
+            if (property.Name == "DisplayName" &&
+                !string.IsNullOrWhiteSpace(
+                    Convert.ToString(
+                        dc.ReadExtendedProperty(
+                            property.Name, column.Name))))
+            {
+                continue;
+            }
 
             object? val = property.GetValue(column);
+
             if (val == null)
                 continue;
 
@@ -595,12 +826,29 @@ public static class DynamicDatabaseTable
                 ? string.Join(",", array)
                 : val.ToString() ?? "";
 
-            dc.SetColumnProperty(property.Name, column.Name, propertyValueString);
+            if (metadata != null)
+            {
+                // SQL Server: collect metadata.
+                metadata.Add((
+                    property.Name,
+                    column.Name,
+                    propertyValueString));
+            }
+            else
+            {
+                // Other databases: existing behavior.
+                dc.SetColumnProperty(
+                    property.Name,
+                    column.Name,
+                    propertyValueString);
+            }
         }
     }
 
     public static void TryToCreateTable(string targetConnectionString)
-        => TryToCreateTable(DefaultSqlType, targetConnectionString, DefaultSchema, Assembly.GetCallingAssembly(), null);
+        => TryToCreateTable(DefaultSqlType, targetConnectionString,
+            DefaultSqlType == SqlType.PostgreSql && DefaultSchema == "dbo" ? "public" : DefaultSchema,
+            Assembly.GetCallingAssembly(), null);
 
     private static void EnsureSchemaExists(SqlType sqlType, string schema, string connectionString)
     {
@@ -667,12 +915,54 @@ public static class DynamicDatabaseTable
             return type;
         }
 
+        if (sqlType == SqlType.PostgreSql || sqlType == SqlType.MySql)
+        {
+            type = NormalizeServerType(sqlType, type);
+            if (type.Contains('(') || type is "TEXT" or "LONGTEXT" or "BYTEA" or "LONGBLOB" or "BOOLEAN" or "INTEGER" or "BIGINT" or "SMALLINT" or "TIMESTAMP" or "DATETIME")
+                return type;
+        }
+
         if (maxLength > 0)
             return $"{type}({maxLength})";
         if (precision > 0 && scale > 0)
             return $"{type}({precision},{scale})";
 
         return type;
+    }
+
+    private static string NormalizeServerType(SqlType engine, string type)
+    {
+        string key = type.Trim().ToUpperInvariant();
+        bool pg = engine == SqlType.PostgreSql;
+        return key switch
+        {
+            "INT" => "INTEGER",
+            "BIT" or "BOOLEAN" => "BOOLEAN",
+            "DATETIME" or "DATETIME2" or "SMALLDATETIME" => pg ? "TIMESTAMP" : "DATETIME",
+            "NVARCHAR(MAX)" or "VARCHAR(MAX)" or "NTEXT" => pg ? "TEXT" : "LONGTEXT",
+            "VARBINARY(MAX)" or "IMAGE" => pg ? "BYTEA" : "LONGBLOB",
+            "UNIQUEIDENTIFIER" => pg ? "UUID" : "CHAR(36)",
+            "NVARCHAR" => "VARCHAR",
+            "NCHAR" => "CHAR",
+            "TINYINT" when pg => "SMALLINT",
+            "FLOAT" when pg => "DOUBLE PRECISION",
+            _ => type
+        };
+    }
+
+    private static string? NormalizeDefault(SqlType engine, string type, string? value)
+    {
+        if (value == null || (engine != SqlType.PostgreSql && engine != SqlType.MySql))
+            return value;
+        if (type.Equals("BOOLEAN", StringComparison.OrdinalIgnoreCase))
+        {
+            string key = value.Trim().Trim('(', ')').ToUpperInvariant();
+            if (key is "0" or "FALSE") return "FALSE";
+            if (key is "1" or "TRUE") return "TRUE";
+        }
+        if (value.Trim().Equals("GETDATE()", StringComparison.OrdinalIgnoreCase))
+            return "CURRENT_TIMESTAMP";
+        return value;
     }
 
     #endregion

@@ -120,13 +120,26 @@ namespace Aarohi.Classes
 
             string topClause = "";
             string limitClause = "";
+            //if (top.HasValue)
+            //{
+            //    if (SqlType == SqlType.Sqlite || SqlType == SqlType.PostgreSql)
+            //        limitClause = $" LIMIT {top.Value}";
+            //    else
+            //        topClause = $"TOP {top.Value} ";
+            //}
+
             if (top.HasValue)
             {
-                if (SqlType == SqlType.Sqlite || SqlType == SqlType.PostgreSql)
-                    limitClause = $" LIMIT {top.Value}";
-                else
+                if (SqlType == SqlType.SqlServer)
+                {
                     topClause = $"TOP {top.Value} ";
+                }
+                else
+                {
+                    limitClause = $" LIMIT {top.Value}";
+                }
             }
+
 
             string sql =
                 $"SELECT {topClause}DISTINCT {baseAlias}.* " +

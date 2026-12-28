@@ -78,6 +78,19 @@ namespace Aarohi.Classes
                 AddCommandParameter(metaCmd, "@t", Table);
                 metaCmd.ExecuteNonQuery();
             }
+            else if (SqlType == SqlType.MySql)
+            {
+                string sql =
+                    $"DROP TABLE IF EXISTS " +
+                    $"{FormatTableName(Schema, Table, SqlType)};";
+
+                using var cmd = CreateCommand(cn, sql);
+
+                extras["sql"] = sql;
+
+                cmd.ExecuteNonQuery();
+            }
+
             else
             {
                 using var cmd = CreateCommand(cn,
@@ -293,6 +306,111 @@ ELSE
                         {
                             UpsertExtendedProperty(EpName_AddedFromSoftware, EpValue_AddedFromSoftware, opt.Name);
                         }
+                    }
+                }
+                else if (SqlType == SqlType.MySql)
+                {
+                    var schema = string.IsNullOrWhiteSpace(Schema) ||
+                        Schema.Equals("dbo", StringComparison.OrdinalIgnoreCase)
+                        ? cn.Database : Schema;
+
+                    bool exists;
+
+                    using (var chk = CreateCommand(cn,
+                        "SELECT 1 FROM information_schema.COLUMNS " +
+                        "WHERE TABLE_SCHEMA=@s " +
+                        "AND TABLE_NAME=@t " +
+                        "AND COLUMN_NAME=@c;"))
+                    {
+                        AddCommandParameter(chk, "@s", schema);
+                        AddCommandParameter(chk, "@t", Table);
+                        AddCommandParameter(chk, "@c", opt.Name);
+
+                        exists = chk.ExecuteScalar() != null;
+                    }
+
+                    if (!exists)
+                    {
+                        if (opt.Identity)
+                            throw new NotSupportedException(
+                                "Adding MySQL identity columns requires an explicit key migration.");
+
+                        bool computed =
+                            !string.IsNullOrWhiteSpace(opt.ComputedExpressionSql);
+
+                        if (computed &&
+                            !string.IsNullOrWhiteSpace(opt.DefaultSql))
+                            throw new InvalidOperationException(
+                                "Computed columns cannot have a default.");
+
+                        if (opt.Persisted && !computed)
+                            throw new InvalidOperationException(
+                                "Persisted requires a computed column.");
+
+                        string tableName =
+                            FormatTableName(schema, Table, SqlType);
+
+                        if (!computed &&
+                            !opt.Nullable &&
+                            string.IsNullOrWhiteSpace(opt.DefaultSql))
+                        {
+                            using var check = CreateCommand(cn,
+                                $"SELECT 1 FROM {tableName} LIMIT 1;");
+
+                            if (check.ExecuteScalar() != null)
+                                throw new InvalidOperationException(
+                                    $"Cannot add NOT NULL column '{opt.Name}' " +
+                                    "to a populated table without a default or backfill.");
+                        }
+
+                        string type =
+                            MapSqlTypeToMySql(ComposeTypeSql(opt));
+
+                        string definition = computed
+                            ? $"{type} GENERATED ALWAYS AS " +
+                              $"({opt.ComputedExpressionSql}) " +
+                              $"{(opt.Persisted ? "STORED" : "VIRTUAL")}"
+                            : $"{type} {(opt.Nullable ? "NULL" : "NOT NULL")}" +
+                              (string.IsNullOrWhiteSpace(opt.DefaultSql)
+                                  ? ""
+                                  : $" DEFAULT {opt.DefaultSql}");
+
+                        string sql =
+                            $"ALTER TABLE {tableName} " +
+                            $"ADD COLUMN {QuoteIdent(opt.Name, SqlType)} " +
+                            $"{definition};";
+
+
+                        extras["sql"] = sql;
+
+                        using var cmd = CreateCommand(cn, sql);
+
+                        System.Diagnostics.Debug.WriteLine(
+                            $"MySQL AddColumn SQL: {sql}");
+
+                        try
+                        {
+                            cmd.ExecuteNonQuery();
+                        }
+                        catch (Exception ex)
+                        {
+                            throw new InvalidOperationException(
+                                $"MySQL column creation failed.\n" +
+                                $"Server Version: {cn.ServerVersion}\n" +
+                                $"Database: {cn.Database}\n" +
+                                $"Table: {Table}\n" +
+                                $"Column: {opt.Name}\n" +
+                                $"Generated SQL: {sql}\n" +
+                                $"Error: {ex.Message}",
+                                ex);
+                        }
+
+
+                        if (!string.IsNullOrEmpty(EpValue_AddedFromSoftware))
+                            UpsertExtendedProperty(
+                                EpName_AddedFromSoftware,
+                                EpValue_AddedFromSoftware,
+                                opt.Name);
                     }
                 }
                 else
@@ -625,6 +743,60 @@ ELSE
                     AddCommandParameter(metaCmd, "@c", column);
                     metaCmd.ExecuteNonQuery();
                 }
+                else if (SqlType == SqlType.MySql)
+                {
+                    var schema = string.IsNullOrWhiteSpace(Schema) ||
+                        Schema.Equals("dbo",
+                            StringComparison.OrdinalIgnoreCase)
+                        ? cn.Database
+                        : Schema;
+
+                    bool exists;
+
+                    using (var chk = CreateCommand(cn,
+                        @"SELECT 1
+          FROM information_schema.COLUMNS
+          WHERE TABLE_SCHEMA = @s
+            AND TABLE_NAME = @t
+            AND COLUMN_NAME = @c;"))
+                    {
+                        AddCommandParameter(chk, "@s", schema);
+                        AddCommandParameter(chk, "@t", Table);
+                        AddCommandParameter(chk, "@c", column);
+
+                        exists = chk.ExecuteScalar() != null;
+                    }
+
+                    if (exists)
+                    {
+                        string sql =
+                            $"ALTER TABLE " +
+                            $"{FormatTableName(schema, Table, SqlType)} " +
+                            $"DROP COLUMN {QuoteIdent(column, SqlType)};";
+
+                        using var cmd = CreateCommand(cn, sql);
+
+                        extras["sql"] = sql;
+
+                        cmd.ExecuteNonQuery();
+                    }
+
+                    EnsureMetadataTableExists(
+                        cn, sqlType: SqlType, schema: schema);
+
+                    using var metaCmd = CreateCommand(cn,
+                        @"DELETE FROM `__Aarohi_Metadata`
+          WHERE `SchemaName` = @s
+            AND `TableName` = @t
+            AND `ColumnName` = @c;");
+
+                    AddCommandParameter(metaCmd, "@s", schema);
+                    AddCommandParameter(metaCmd, "@t", Table);
+                    AddCommandParameter(metaCmd, "@c", column);
+
+                    metaCmd.ExecuteNonQuery();
+                }
+
                 else
                 {
                     using var cmd = CreateCommand(cn,

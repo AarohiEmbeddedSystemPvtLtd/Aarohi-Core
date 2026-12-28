@@ -143,19 +143,32 @@ namespace Aarohi.Classes
                         list.Add(col);
                 }
             }
-            else if (SqlType == SqlType.PostgreSql)
+
+            else if (SqlType == SqlType.PostgreSql ||
+                     SqlType == SqlType.MySql)
             {
-                var s = ResolveSchema(schema, SqlType);
+                var s = SqlType == SqlType.MySql
+                    ? (string.IsNullOrWhiteSpace(schema) ||
+                       schema.Equals("dbo",
+                           StringComparison.OrdinalIgnoreCase)
+                        ? cn.Database
+                        : schema)
+                    : ResolveSchema(schema, SqlType);
+
                 using var cmd = CreateCommand(cn, @"
-SELECT column_name
-FROM information_schema.columns
-WHERE table_schema = @s AND table_name = @t
-ORDER BY ordinal_position;");
+        SELECT column_name
+        FROM information_schema.columns
+        WHERE table_schema = @s
+          AND table_name = @t
+        ORDER BY ordinal_position;");
+
                 AddCommandParameter(cmd, "@s", s);
                 AddCommandParameter(cmd, "@t", table);
 
                 using var rd = cmd.ExecuteReader();
-                while (rd.Read()) list.Add(rd.GetString(0));
+
+                while (rd.Read())
+                    list.Add(rd.GetString(0));
             }
             else
             {
