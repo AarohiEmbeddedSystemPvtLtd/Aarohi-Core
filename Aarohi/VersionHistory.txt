@@ -45,5 +45,15 @@ Add username debounce autocomplete and eye button
 - Retained SQLite, MySQL and PostgreSQL functionality.
 - Compilation and performance verification pending.
 ==========================================================================
+ [Abhishek Dabhade] 1.0.15.10
+ Date: 31/12/2026
+
+ - Added composite primary key support using multiple IsPrimaryKey markings.
+- Added AllowNoPrimaryKey support for tables without primary keys.
+- Fixed nullable primary key column creation errors.
+- Enhanced automatic table creation for SQL Server, SQLite, PostgreSQL and MySQL.
+- Added primary key schema verification without modifying existing constraints.
+- Preserved legacy automatic primary key selection and existing CRUD APIs.
+==============================================================================
 
 
