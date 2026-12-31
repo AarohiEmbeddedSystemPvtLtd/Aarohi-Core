@@ -201,7 +201,26 @@ public partial class ExtendedDataGridView : UserControl
             typeof(ExtendedDataGridView),
             new PropertyMetadata(Visibility.Collapsed));
 
+    public static readonly DependencyProperty UseDataTypeFilterProperty =
+        DependencyProperty.Register(
+            nameof(UseDataTypeFilter),
+            typeof(bool),
+            typeof(ExtendedDataGridView),
+            new PropertyMetadata(false));
+
+    private enum FilterDataTypeKind
+    {
+        Text,
+        Numeric,
+        Date,
+        Time,
+        Boolean,
+        Enum
+    }
+
     private string? pendingFilterPropertyName;
+    private FilterDataTypeKind pendingFilterDataType = FilterDataTypeKind.Text;
+    private Type? pendingFilterColumnType;
     private ColumnFilter? userFilter;
     private readonly List<object> sourceItems = new();
     private readonly List<object> filteredItems = new();
@@ -368,6 +387,12 @@ public partial class ExtendedDataGridView : UserControl
     {
         get { return (DataGridSelectionUnit)GetValue(SelectionUnitProperty); }
         set { SetValue(SelectionUnitProperty, value); }
+    }
+
+    public bool UseDataTypeFilter
+    {
+        get { return (bool)GetValue(UseDataTypeFilterProperty); }
+        set { SetValue(UseDataTypeFilterProperty, value); }
     }
 
     public ExtendedDataGridView()
@@ -1039,18 +1064,61 @@ public partial class ExtendedDataGridView : UserControl
 
         pendingFilterPropertyName = GetColumnPropertyName(column);
         FilterColumnText.Text = $"Filter {column.Header}";
+
+        if (!UseDataTypeFilter)
+        {
+            pendingFilterDataType = FilterDataTypeKind.Text;
+            pendingFilterColumnType = null;
+            ConfigureLegacyFilterPopup();
+            FilterPopup.PlacementTarget = button;
+            FilterPopup.IsOpen = true;
+            FilterValueTextBox.Focus();
+            FilterValueTextBox.SelectAll();
+            return;
+        }
+
+        pendingFilterColumnType = ResolveColumnDataType(pendingFilterPropertyName);
+        pendingFilterDataType = GetFilterDataTypeKind(pendingFilterColumnType);
+        ConfigureTypedFilterPopup(pendingFilterDataType, pendingFilterColumnType);
+
         FilterPopup.PlacementTarget = button;
         FilterPopup.IsOpen = true;
-        FilterValueTextBox.Focus();
-        FilterValueTextBox.SelectAll();
+        FocusActiveFilterInput();
+    }
+
+    private void FilterModeRadio_OnChecked(object sender, RoutedEventArgs e)
+    {
+        if (!IsLoaded || FilterValueToTextBox is null || FilterDateToPicker is null || FilterValueLabel is null)
+        {
+            return;
+        }
+
+        UpdateBetweenInputVisibility();
     }
 
     private void ApplyFilterButton_OnClick(object sender, RoutedEventArgs e)
     {
-        string? filterValue = FilterValueTextBox.Text?.Trim();
-        userFilter = string.IsNullOrWhiteSpace(pendingFilterPropertyName) || string.IsNullOrWhiteSpace(filterValue)
-            ? null
-            : new ColumnFilter(pendingFilterPropertyName, FindSelectedFilterMode(), filterValue);
+        if (!UseDataTypeFilter)
+        {
+            string? legacyValue = FilterValueTextBox.Text?.Trim();
+            userFilter = string.IsNullOrWhiteSpace(pendingFilterPropertyName) || string.IsNullOrWhiteSpace(legacyValue)
+                ? null
+                : new ColumnFilter(pendingFilterPropertyName, FindSelectedFilterMode(), legacyValue);
+        }
+        else
+        {
+            string mode = FindSelectedFilterMode();
+            (string? primaryValue, string? secondaryValue) = ReadActiveFilterValues(mode);
+            bool isBetweenMissingSecond = string.Equals(mode, "Between Filter", StringComparison.Ordinal) &&
+                                          string.IsNullOrWhiteSpace(secondaryValue);
+
+            userFilter = string.IsNullOrWhiteSpace(pendingFilterPropertyName) ||
+                         string.IsNullOrWhiteSpace(primaryValue) ||
+                         isBetweenMissingSecond
+                ? null
+                : new ColumnFilter(pendingFilterPropertyName, mode, primaryValue, secondaryValue, pendingFilterColumnType);
+        }
+
         ApplyCurrentFilter();
         UpdateColumnFilterIndicators();
         FilterPopup.IsOpen = false;
@@ -1059,7 +1127,7 @@ public partial class ExtendedDataGridView : UserControl
     private void ClearFilterButton_OnClick(object sender, RoutedEventArgs e)
     {
         userFilter = null;
-        FilterValueTextBox.Clear();
+        ResetFilterPopupInputs();
         ApplyCurrentFilter();
         UpdateColumnFilterIndicators();
         FilterPopup.IsOpen = false;
@@ -1079,6 +1147,25 @@ public partial class ExtendedDataGridView : UserControl
         }
 
         object? rawValue = GetValue(item, filter.PropertyName);
+        if (!UseDataTypeFilter)
+        {
+            return MatchLegacyFilter(rawValue, filter);
+        }
+
+        Type? columnType = filter.ColumnType ?? ResolveColumnDataType(filter.PropertyName);
+        return GetFilterDataTypeKind(columnType) switch
+        {
+            FilterDataTypeKind.Numeric => MatchComparableFilter<decimal>(rawValue, filter, TryConvertToDecimal, TryParseDecimal),
+            FilterDataTypeKind.Date => MatchComparableFilter<DateTime>(rawValue, filter, TryConvertToDate, TryParseDate),
+            FilterDataTypeKind.Time => MatchComparableFilter<TimeSpan>(rawValue, filter, TryConvertToTimeSpan, TryParseTimeSpan),
+            FilterDataTypeKind.Boolean => MatchBooleanFilter(rawValue, filter),
+            FilterDataTypeKind.Enum => MatchEnumFilter(rawValue, filter),
+            _ => MatchLegacyFilter(rawValue, filter)
+        };
+    }
+
+    private static bool MatchLegacyFilter(object? rawValue, ColumnFilter filter)
+    {
         string cellValue = rawValue?.ToString() ?? string.Empty;
         string filterValue = filter.Value;
 
@@ -1092,6 +1179,487 @@ public partial class ExtendedDataGridView : UserControl
             "Less Than Filter" => CompareValues(cellValue, filterValue) < 0,
             _ => cellValue.Contains(filterValue, StringComparison.OrdinalIgnoreCase)
         };
+    }
+
+    private delegate bool TryConvertValue<T>(object? rawValue, out T result);
+    private delegate bool TryParseFilterText<T>(string? text, out T result);
+
+    private static bool MatchComparableFilter<T>(
+        object? rawValue,
+        ColumnFilter filter,
+        TryConvertValue<T> tryConvert,
+        TryParseFilterText<T> tryParse)
+        where T : struct, IComparable<T>
+    {
+        if (filter.Mode is "Contains Filter" or "Starts With Filter" or "Ends With Filter")
+        {
+            return MatchLegacyFilter(rawValue, filter);
+        }
+
+        if (!tryConvert(rawValue, out T cellValue) || !tryParse(filter.Value, out T targetValue))
+        {
+            return false;
+        }
+
+        int cmp = cellValue.CompareTo(targetValue);
+        return filter.Mode switch
+        {
+            "Equal Filter" => cmp == 0,
+            "Not Equal Filter" => cmp != 0,
+            "Greater Than Filter" => cmp > 0,
+            "Greater Or Equal Filter" => cmp >= 0,
+            "Less Than Filter" => cmp < 0,
+            "Less Or Equal Filter" => cmp <= 0,
+            "Between Filter" => tryParse(filter.SecondaryValue, out T endValue) &&
+                                ((targetValue.CompareTo(endValue) <= 0)
+                                    ? (cellValue.CompareTo(targetValue) >= 0 && cellValue.CompareTo(endValue) <= 0)
+                                    : (cellValue.CompareTo(endValue) >= 0 && cellValue.CompareTo(targetValue) <= 0)),
+            _ => cmp == 0
+        };
+    }
+
+    private static bool MatchBooleanFilter(object? rawValue, ColumnFilter filter)
+    {
+        if (!TryConvertToBool(rawValue, out bool cellBool) || !bool.TryParse(filter.Value, out bool targetBool))
+        {
+            return false;
+        }
+
+        return filter.Mode == "Not Equal Filter"
+            ? cellBool != targetBool
+            : cellBool == targetBool;
+    }
+
+    private static bool MatchEnumFilter(object? rawValue, ColumnFilter filter)
+    {
+        string cellText = rawValue?.ToString() ?? string.Empty;
+        bool isEqual = string.Equals(cellText, filter.Value, StringComparison.OrdinalIgnoreCase);
+        return filter.Mode == "Not Equal Filter" ? !isEqual : isEqual;
+    }
+
+    private void ConfigureLegacyFilterPopup()
+    {
+        SetOperatorVisibilities(
+            contains: true, equals: true, notEqual: true, startsWith: true, endsWith: true,
+            greaterThan: true, greaterOrEqual: false, lessThan: true, lessOrEqual: false, between: false);
+
+        FilterModeContainsRadio.IsChecked = true;
+        ShowSingleInputMode(FilterDataTypeKind.Text);
+    }
+
+    private void ConfigureTypedFilterPopup(FilterDataTypeKind kind, Type? columnType)
+    {
+        ResetFilterPopupInputs();
+
+        switch (kind)
+        {
+            case FilterDataTypeKind.Numeric:
+            case FilterDataTypeKind.Date:
+            case FilterDataTypeKind.Time:
+                SetOperatorVisibilities(
+                    contains: false, equals: true, notEqual: true, startsWith: false, endsWith: false,
+                    greaterThan: true, greaterOrEqual: true, lessThan: true, lessOrEqual: true, between: true);
+                FilterModeEqualsRadio.IsChecked = true;
+                break;
+
+            case FilterDataTypeKind.Boolean:
+                SetOperatorVisibilities(
+                    contains: false, equals: true, notEqual: false, startsWith: false, endsWith: false,
+                    greaterThan: false, greaterOrEqual: false, lessThan: false, lessOrEqual: false, between: false);
+                FilterModeEqualsRadio.IsChecked = true;
+                break;
+
+            case FilterDataTypeKind.Enum:
+                SetOperatorVisibilities(
+                    contains: false, equals: true, notEqual: true, startsWith: false, endsWith: false,
+                    greaterThan: false, greaterOrEqual: false, lessThan: false, lessOrEqual: false, between: false);
+                FilterModeEqualsRadio.IsChecked = true;
+                if (columnType is not null && columnType.IsEnum)
+                {
+                    FilterEnumComboBox.ItemsSource = Enum.GetNames(columnType);
+                    if (FilterEnumComboBox.Items.Count > 0)
+                    {
+                        FilterEnumComboBox.SelectedIndex = 0;
+                    }
+                }
+                break;
+
+            default:
+                SetOperatorVisibilities(
+                    contains: true, equals: true, notEqual: true, startsWith: true, endsWith: true,
+                    greaterThan: false, greaterOrEqual: false, lessThan: false, lessOrEqual: false, between: false);
+                FilterModeContainsRadio.IsChecked = true;
+                break;
+        }
+
+        ShowSingleInputMode(kind);
+        RestoreExistingFilterToPopup(kind);
+        UpdateBetweenInputVisibility();
+    }
+
+    private void SetOperatorVisibilities(
+        bool contains,
+        bool equals,
+        bool notEqual,
+        bool startsWith,
+        bool endsWith,
+        bool greaterThan,
+        bool greaterOrEqual,
+        bool lessThan,
+        bool lessOrEqual,
+        bool between)
+    {
+        FilterModeContainsRadio.Visibility = contains ? Visibility.Visible : Visibility.Collapsed;
+        FilterModeEqualsRadio.Visibility = equals ? Visibility.Visible : Visibility.Collapsed;
+        FilterModeNotEqualRadio.Visibility = notEqual ? Visibility.Visible : Visibility.Collapsed;
+        FilterModeStartsWithRadio.Visibility = startsWith ? Visibility.Visible : Visibility.Collapsed;
+        FilterModeEndsWithRadio.Visibility = endsWith ? Visibility.Visible : Visibility.Collapsed;
+        FilterModeGreaterThanRadio.Visibility = greaterThan ? Visibility.Visible : Visibility.Collapsed;
+        FilterModeGreaterOrEqualRadio.Visibility = greaterOrEqual ? Visibility.Visible : Visibility.Collapsed;
+        FilterModeLessThanRadio.Visibility = lessThan ? Visibility.Visible : Visibility.Collapsed;
+        FilterModeLessOrEqualRadio.Visibility = lessOrEqual ? Visibility.Visible : Visibility.Collapsed;
+        FilterModeBetweenRadio.Visibility = between ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void ShowSingleInputMode(FilterDataTypeKind kind)
+    {
+        bool isTextBased = kind is FilterDataTypeKind.Text or FilterDataTypeKind.Numeric or FilterDataTypeKind.Time;
+        FilterValueTextBox.Visibility = isTextBased ? Visibility.Visible : Visibility.Collapsed;
+        FilterValueToTextBox.Visibility = Visibility.Collapsed;
+        FilterDatePicker.Visibility = kind == FilterDataTypeKind.Date ? Visibility.Visible : Visibility.Collapsed;
+        FilterDateToPicker.Visibility = Visibility.Collapsed;
+        FilterBoolPanel.Visibility = kind == FilterDataTypeKind.Boolean ? Visibility.Visible : Visibility.Collapsed;
+        FilterEnumComboBox.Visibility = kind == FilterDataTypeKind.Enum ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void UpdateBetweenInputVisibility()
+    {
+        bool isBetween = UseDataTypeFilter && FilterModeBetweenRadio.IsChecked == true;
+        bool isDate = pendingFilterDataType == FilterDataTypeKind.Date;
+        bool isTextNumericOrTime = pendingFilterDataType is FilterDataTypeKind.Numeric or FilterDataTypeKind.Time;
+
+        FilterDateToPicker.Visibility = isBetween && isDate ? Visibility.Visible : Visibility.Collapsed;
+        FilterValueToTextBox.Visibility = isBetween && isTextNumericOrTime ? Visibility.Visible : Visibility.Collapsed;
+        FilterValueLabel.Text = isBetween ? "Range (From / To)" : "Value";
+    }
+
+    private void ResetFilterPopupInputs()
+    {
+        FilterValueTextBox.Clear();
+        FilterValueToTextBox.Clear();
+        FilterDatePicker.SelectedDate = null;
+        FilterDateToPicker.SelectedDate = null;
+        FilterBoolTrueRadio.IsChecked = true;
+        FilterBoolFalseRadio.IsChecked = false;
+        FilterEnumComboBox.ItemsSource = null;
+    }
+
+    private void RestoreExistingFilterToPopup(FilterDataTypeKind kind)
+    {
+        if (userFilter is null ||
+            !string.Equals(userFilter.PropertyName, pendingFilterPropertyName, StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        foreach (RadioButton radio in FindVisualChildren<RadioButton>(FilterModesPanel))
+        {
+            if (radio.Visibility == Visibility.Visible &&
+                string.Equals(radio.Tag?.ToString(), userFilter.Mode, StringComparison.Ordinal))
+            {
+                radio.IsChecked = true;
+                break;
+            }
+        }
+
+        switch (kind)
+        {
+            case FilterDataTypeKind.Date:
+                if (TryParseDate(userFilter.Value, out DateTime fromDate))
+                    FilterDatePicker.SelectedDate = fromDate;
+                if (TryParseDate(userFilter.SecondaryValue, out DateTime toDate))
+                    FilterDateToPicker.SelectedDate = toDate;
+                break;
+
+            case FilterDataTypeKind.Boolean:
+                if (bool.TryParse(userFilter.Value, out bool b))
+                {
+                    FilterBoolTrueRadio.IsChecked = b;
+                    FilterBoolFalseRadio.IsChecked = !b;
+                }
+                break;
+
+            case FilterDataTypeKind.Enum:
+                FilterEnumComboBox.SelectedItem = userFilter.Value;
+                break;
+
+            default:
+                FilterValueTextBox.Text = userFilter.Value;
+                FilterValueToTextBox.Text = userFilter.SecondaryValue ?? string.Empty;
+                break;
+        }
+    }
+
+    private void FocusActiveFilterInput()
+    {
+        switch (pendingFilterDataType)
+        {
+            case FilterDataTypeKind.Date:
+                FilterDatePicker.Focus();
+                break;
+            case FilterDataTypeKind.Boolean:
+                FilterBoolTrueRadio.Focus();
+                break;
+            case FilterDataTypeKind.Enum:
+                FilterEnumComboBox.Focus();
+                break;
+            default:
+                FilterValueTextBox.Focus();
+                FilterValueTextBox.SelectAll();
+                break;
+        }
+    }
+
+    private (string? Primary, string? Secondary) ReadActiveFilterValues(string mode)
+    {
+        bool isBetween = string.Equals(mode, "Between Filter", StringComparison.Ordinal);
+
+        return pendingFilterDataType switch
+        {
+            FilterDataTypeKind.Date => (
+                FilterDatePicker.SelectedDate?.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
+                isBetween ? FilterDateToPicker.SelectedDate?.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) : null),
+            FilterDataTypeKind.Boolean => (
+                FilterBoolTrueRadio.IsChecked == true ? bool.TrueString : bool.FalseString,
+                null),
+            FilterDataTypeKind.Enum => (
+                FilterEnumComboBox.SelectedItem?.ToString(),
+                null),
+            _ => (
+                FilterValueTextBox.Text?.Trim(),
+                isBetween ? FilterValueToTextBox.Text?.Trim() : null)
+        };
+    }
+
+    private Type? ResolveColumnDataType(string propertyName)
+    {
+        if (string.IsNullOrWhiteSpace(propertyName))
+        {
+            return null;
+        }
+
+        if (ItemsSource is DataView dataView && dataView.Table is not null && dataView.Table.Columns.Contains(propertyName))
+        {
+            return Nullable.GetUnderlyingType(dataView.Table.Columns[propertyName]!.DataType)
+                   ?? dataView.Table.Columns[propertyName]!.DataType;
+        }
+
+        foreach (object item in sourceItems)
+        {
+            if (item is DataRowView drv && drv.Row.Table.Columns.Contains(propertyName))
+            {
+                Type colType = drv.Row.Table.Columns[propertyName]!.DataType;
+                return Nullable.GetUnderlyingType(colType) ?? colType;
+            }
+
+            if (item is DataRow dr && dr.Table.Columns.Contains(propertyName))
+            {
+                Type colType = dr.Table.Columns[propertyName]!.DataType;
+                return Nullable.GetUnderlyingType(colType) ?? colType;
+            }
+
+            if (item is IDictionary<string, object?> dict)
+            {
+                if (dict.TryGetValue(propertyName, out object? val) && val is not null and not DBNull)
+                {
+                    Type valType = val.GetType();
+                    return Nullable.GetUnderlyingType(valType) ?? valType;
+                }
+                continue;
+            }
+
+            if (item is IDictionary legacyDict)
+            {
+                if (legacyDict.Contains(propertyName) && legacyDict[propertyName] is object val && val is not DBNull)
+                {
+                    Type valType = val.GetType();
+                    return Nullable.GetUnderlyingType(valType) ?? valType;
+                }
+                continue;
+            }
+
+            PropertyDescriptor? prop = TypeDescriptor.GetProperties(item)[propertyName];
+            if (prop is not null)
+            {
+                return Nullable.GetUnderlyingType(prop.PropertyType) ?? prop.PropertyType;
+            }
+        }
+
+        return null;
+    }
+
+    private static FilterDataTypeKind GetFilterDataTypeKind(Type? type)
+    {
+        if (type is null)
+        {
+            return FilterDataTypeKind.Text;
+        }
+
+        Type underlying = Nullable.GetUnderlyingType(type) ?? type;
+        if (underlying.IsEnum)
+        {
+            return FilterDataTypeKind.Enum;
+        }
+
+        if (underlying == typeof(bool))
+        {
+            return FilterDataTypeKind.Boolean;
+        }
+
+        if (underlying == typeof(DateTime) || underlying == typeof(DateTimeOffset) || underlying == typeof(DateOnly))
+        {
+            return FilterDataTypeKind.Date;
+        }
+
+        if (underlying == typeof(TimeSpan) || underlying == typeof(TimeOnly))
+        {
+            return FilterDataTypeKind.Time;
+        }
+
+        if (underlying == typeof(byte) || underlying == typeof(sbyte) ||
+            underlying == typeof(short) || underlying == typeof(ushort) ||
+            underlying == typeof(int) || underlying == typeof(uint) ||
+            underlying == typeof(long) || underlying == typeof(ulong) ||
+            underlying == typeof(float) || underlying == typeof(double) ||
+            underlying == typeof(decimal))
+        {
+            return FilterDataTypeKind.Numeric;
+        }
+
+        return FilterDataTypeKind.Text;
+    }
+
+    private static bool TryConvertToDecimal(object? rawValue, out decimal result)
+    {
+        if (rawValue is null or DBNull)
+        {
+            result = default;
+            return false;
+        }
+
+        if (rawValue is decimal d)
+        {
+            result = d;
+            return true;
+        }
+
+        try
+        {
+            if (rawValue is IConvertible && rawValue is not bool and not string and not DateTime)
+            {
+                result = Convert.ToDecimal(rawValue, CultureInfo.InvariantCulture);
+                return true;
+            }
+        }
+        catch
+        {
+            // Fall back to string parsing below.
+        }
+
+        return TryParseDecimal(rawValue.ToString(), out result);
+    }
+
+    private static bool TryParseDecimal(string? text, out decimal result)
+    {
+        return decimal.TryParse(text, NumberStyles.Any, CultureInfo.CurrentCulture, out result) ||
+               decimal.TryParse(text, NumberStyles.Any, CultureInfo.InvariantCulture, out result);
+    }
+
+    private static bool TryConvertToDate(object? rawValue, out DateTime result)
+    {
+        switch (rawValue)
+        {
+            case null or DBNull:
+                result = default;
+                return false;
+            case DateTime dt:
+                result = dt.Date;
+                return true;
+            case DateTimeOffset dto:
+                result = dto.Date;
+                return true;
+            case DateOnly dOnly:
+                result = dOnly.ToDateTime(TimeOnly.MinValue);
+                return true;
+            default:
+                return TryParseDate(rawValue.ToString(), out result);
+        }
+    }
+
+    private static bool TryParseDate(string? text, out DateTime result)
+    {
+        if (DateTime.TryParse(text, CultureInfo.CurrentCulture, DateTimeStyles.None, out DateTime parsed) ||
+            DateTime.TryParse(text, CultureInfo.InvariantCulture, DateTimeStyles.None, out parsed))
+        {
+            result = parsed.Date;
+            return true;
+        }
+
+        result = default;
+        return false;
+    }
+
+    private static bool TryConvertToTimeSpan(object? rawValue, out TimeSpan result)
+    {
+        switch (rawValue)
+        {
+            case null or DBNull:
+                result = default;
+                return false;
+            case TimeSpan ts:
+                result = ts;
+                return true;
+            case TimeOnly to:
+                result = to.ToTimeSpan();
+                return true;
+            default:
+                return TryParseTimeSpan(rawValue.ToString(), out result);
+        }
+    }
+
+    private static bool TryParseTimeSpan(string? text, out TimeSpan result)
+    {
+        if (TimeSpan.TryParse(text, CultureInfo.CurrentCulture, out result) ||
+            TimeSpan.TryParse(text, CultureInfo.InvariantCulture, out result))
+        {
+            return true;
+        }
+
+        if (TimeOnly.TryParse(text, CultureInfo.CurrentCulture, DateTimeStyles.None, out TimeOnly to) ||
+            TimeOnly.TryParse(text, CultureInfo.InvariantCulture, DateTimeStyles.None, out to))
+        {
+            result = to.ToTimeSpan();
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool TryConvertToBool(object? rawValue, out bool result)
+    {
+        if (rawValue is bool b)
+        {
+            result = b;
+            return true;
+        }
+
+        if (rawValue is null or DBNull)
+        {
+            result = false;
+            return false;
+        }
+
+        return bool.TryParse(rawValue.ToString(), out result);
     }
 
     private static int CompareValues(string left, string right)
@@ -1860,4 +2428,9 @@ public sealed class ColumnOption : INotifyPropertyChanged
     public event PropertyChangedEventHandler? PropertyChanged;
 }
 
-internal sealed record ColumnFilter(string PropertyName, string Mode, string Value);
+internal sealed record ColumnFilter(
+    string PropertyName,
+    string Mode,
+    string Value,
+    string? SecondaryValue = null,
+    Type? ColumnType = null);
