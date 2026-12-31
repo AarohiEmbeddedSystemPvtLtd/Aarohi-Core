@@ -562,202 +562,298 @@ public static class DynamicDatabaseTable
     /// <summary>
     /// Scans the target assembly via Reflection for table specification classes and provisions tables and columns for any SqlType.
     /// </summary>
-    public static void TryToCreateTable(
-        SqlType sqlType,
-        string targetConnectionString,
-        string? schema = null,
-        Assembly? targetAssembly = null,
-        string? targetNamespace = null)
+    public static void TryToCreateTable(SqlType sqlType,string targetConnectionString,
+     string? schema = null,Assembly? targetAssembly = null,string? targetNamespace = null)
     {
         if (string.IsNullOrEmpty(targetConnectionString))
-            throw new ArgumentException("Connection string cannot be null or empty.", nameof(targetConnectionString));
+        {
+            throw new ArgumentException(
+                "Connection string cannot be null or empty.",
+                nameof(targetConnectionString));
+        }
 
         ConnectionString = targetConnectionString;
-        if (targetAssembly == null || targetAssembly == typeof(DynamicDatabaseTable).Assembly)
+
+        if (targetAssembly == null ||
+            targetAssembly == typeof(DynamicDatabaseTable).Assembly)
         {
             targetAssembly = Assembly.GetEntryAssembly();
-            if (targetAssembly == null || targetAssembly == typeof(DynamicDatabaseTable).Assembly)
+
+            if (targetAssembly == null ||
+                targetAssembly == typeof(DynamicDatabaseTable).Assembly)
             {
-                targetAssembly = AppDomain.CurrentDomain.GetAssemblies()
-                    .FirstOrDefault(a => !a.IsDynamic && a != typeof(DynamicDatabaseTable).Assembly && a.GetTypes().Any(t => t.GetNestedType("Columns", BindingFlags.Public | BindingFlags.Static) != null))
+                targetAssembly = AppDomain.CurrentDomain
+                    .GetAssemblies()
+                    .FirstOrDefault(a =>
+                        !a.IsDynamic &&
+                        a != typeof(DynamicDatabaseTable).Assembly &&
+                        a.GetTypes().Any(t =>
+                            t.GetNestedType(
+                                "Columns",
+                                BindingFlags.Public |
+                                BindingFlags.Static) != null))
                     ?? Assembly.GetCallingAssembly();
             }
         }
+
         if (sqlType == SqlType.MySql)
         {
-            schema = new MySqlConnectionStringBuilder(targetConnectionString).Database;
+            schema = new MySqlConnectionStringBuilder(
+                targetConnectionString).Database;
+
             EnsureIdent(schema);
         }
-        else if (sqlType == SqlType.PostgreSql && string.IsNullOrWhiteSpace(schema))
+        else if (sqlType == SqlType.PostgreSql &&
+                 string.IsNullOrWhiteSpace(schema))
+        {
             schema = "public";
+        }
         else
+        {
             schema ??= "dbo";
+        }
 
-        // Set global default connection for DynamicClass
-        DynamicClass.ConfigureDefault(sqlType, () => CreateConnection(sqlType, targetConnectionString));
+        // Set global default connection.
+        DynamicClass.ConfigureDefault(
+            sqlType,
+            () => CreateConnection(
+                sqlType,
+                targetConnectionString));
 
         string currentTable = "";
         string currentColumn = "";
         string operation = "Ensure schema";
+
         try
         {
-            // 1. Ensure schema exists if applicable
-            EnsureSchemaExists(sqlType, schema, targetConnectionString);
+            // Ensure schema exists.
+            EnsureSchemaExists(
+                sqlType,
+                schema,
+                targetConnectionString);
 
-            // 2. Discover specification classes
-            var specificationClasses = DiscoverTableSpecificationClasses(targetAssembly, targetNamespace);
+            // Discover table specification classes.
+            var specificationClasses =
+                DiscoverTableSpecificationClasses(
+                    targetAssembly,
+                    targetNamespace);
 
-            // 3. Provision each discovered table
             foreach (Type specClass in specificationClasses)
             {
-                string tableName = specClass.GetField("Name")?.GetValue(null)?.ToString() ?? specClass.Name;
+                string tableName =
+                    specClass.GetField("Name")
+                        ?.GetValue(null)?.ToString()
+                    ?? specClass.Name;
+
                 currentTable = tableName;
                 currentColumn = "";
                 operation = "Read table specification";
-                string tableDisplayName = specClass.GetField("DisplayName")?.GetValue(null)?.ToString() ?? specClass.Name;
-                string description = specClass.GetField("Description")?.GetValue(null)?.ToString() ?? specClass.Name;
-                string groups = specClass.GetField("Groups")?.GetValue(null)?.ToString() ?? specClass.Name;
 
-                Type? columnsClass = specClass.GetNestedType("Columns", BindingFlags.Public | BindingFlags.Static | BindingFlags.IgnoreCase);
+                string tableDisplayName =
+                    specClass.GetField("DisplayName")
+                        ?.GetValue(null)?.ToString()
+                    ?? specClass.Name;
+
+                string description =
+                    specClass.GetField("Description")
+                        ?.GetValue(null)?.ToString()
+                    ?? specClass.Name;
+
+                string groups =
+                    specClass.GetField("Groups")
+                        ?.GetValue(null)?.ToString()
+                    ?? specClass.Name;
+
+                Type? columnsClass =
+                    specClass.GetNestedType(
+                        "Columns",
+                        BindingFlags.Public |
+                        BindingFlags.Static |
+                        BindingFlags.IgnoreCase);
+
                 if (columnsClass == null)
                     continue;
 
                 List<Column> columns = GetColumns(columnsClass);
+
                 if (columns.Count == 0)
                     continue;
 
-                Column? pkColumn = columns.FirstOrDefault(c => c.IsPrimaryKey)
-                    ?? columns.FirstOrDefault(c => c.Name.Equals("Id", StringComparison.OrdinalIgnoreCase) ||
-                                                   c.Name.Equals($"{tableName}Id", StringComparison.OrdinalIgnoreCase))
-                    ?? columns.FirstOrDefault();
+                // Check whether table explicitly allows no PK.
+                bool keyless = specClass.GetField(
+                    "AllowNoPrimaryKey",
+                    BindingFlags.Public |
+                    BindingFlags.Static)
+                    ?.GetValue(null) is true;
 
-                if (pkColumn == null)
-                    continue;
+                // Collect all marked primary key columns.
+                var keys = columns
+                    .Where(c => c.IsPrimaryKey)
+                    .ToList();
 
-                DynamicClass dc = new DynamicClass(schema, tableName, pkColumn.Name, sqlType);
-                dc.InstanceConnectionFactory = () => CreateConnection(sqlType, targetConnectionString);
-
-                // Build Primary Key Definition
-                string builtSqlType = MapDataType(sqlType, pkColumn.DataType, pkColumn.MaxLength, pkColumn.Precision, pkColumn.Scale);
-
-                var pkDef = new DynamicClass.ColumnDef
+                // Reject conflicting configuration.
+                if (keyless && keys.Count != 0)
                 {
-                    Name = pkColumn.Name,
-                    SqlType = builtSqlType,
-                    Nullable = pkColumn.Nullable,
-                    Identity = pkColumn.Identity,
-                    PrimaryKey = true
+                    throw new InvalidOperationException(
+                        $"Table '{tableName}' allows no key " +
+                        "but also marks primary key columns.");
+                }
+
+                // Preserve legacy automatic primary key selection.
+                if (!keyless && keys.Count == 0)
+                {
+                    keys.Add(columns.FirstOrDefault(c =>
+                        c.Name.Equals(
+                            "Id",
+                            StringComparison.OrdinalIgnoreCase) ||
+                        c.Name.Equals(
+                            $"{tableName}Id",
+                            StringComparison.OrdinalIgnoreCase))
+                        ?? columns[0]);
+                }
+
+                // Initialize without premature key detection.
+                var dc = new DynamicClass
+                {
+                    Schema = schema,
+                    Table = tableName,
+                    SqlType = sqlType,
+
+                    KeyColumn = keys.Count == 1
+                        ? keys[0].Name
+                        : "",
+
+                    InstanceConnectionFactory =
+                        () => CreateConnection(
+                            sqlType,
+                            targetConnectionString)
                 };
-                pkDef.Validate();
-                dc.SchemaSpec.Add(pkColumn.Name, pkDef);
 
-                // Create or verify table
                 operation = "Ensure table";
-                //dc.EnsureTable();
-                //operation = "Table metadata";
 
-                //// Set table metadata
-                //dc.SetTableDisplayName(tableDisplayName);
-                //dc.SetTableProperty("Description", description);
-                //dc.SetTableProperty("Groups", groups);
+                HashSet<string>? provisioned = null;
 
-                //// Set PK column extended properties
-                //currentColumn = pkColumn.Name;
-                //operation = "Primary key metadata";
-                //SetColumnMetadataProperties(dc, pkColumn);
-                dc.EnsureTable();
+                // Preserve single primary key creation.
+                if (keys.Count == 1)
+                {
+                    var pk = keys[0];
+
+                    var def = new DynamicClass.ColumnDef
+                    {
+                        Name = pk.Name,
+
+                        SqlType = MapDataType(
+                            sqlType,
+                            pk.DataType,
+                            pk.MaxLength,
+                            pk.Precision,
+                            pk.Scale),
+
+                        Nullable = pk.Nullable,
+                        Identity = pk.Identity,
+                        PrimaryKey = true
+                    };
+
+                    def.Validate();
+
+                    dc.SchemaSpec.Add(pk.Name, def);
+
+                    dc.EnsureTable();
+                }
+                else
+                {
+                    // Composite or keyless table.
+                    // Create all columns in one statement.
+                    var definitions =
+                        new List<DynamicClass.ColumnAddOptions>();
+
+                    foreach (var column in columns)
+                    {
+                        currentColumn = column.Name;
+
+                        var option = BuildColumnOptions(
+                            sqlType,
+                            column,
+                            true);
+
+                        definitions.Add(option);
+                    }
+
+                    currentColumn = "";
+
+                    provisioned = dc.EnsureDeclaredTable(
+                        definitions,
+                        keys.Select(k => k.Name).ToArray());
+                }
 
                 operation = "Table metadata";
 
-                // SQL Server: defer metadata until all columns exist.
-                List<(string Name, string? Column, string Value)>? metadata =
-                    sqlType == SqlType.SqlServer ? new() : null;
+                // Preserve SQL Server metadata batching.
+                List<(string Name, string? Column, string Value)>?
+                    metadata = sqlType == SqlType.SqlServer
+                        ? new()
+                        : null;
 
                 if (metadata != null)
                 {
-                    metadata.Add(("DisplayName", null, tableDisplayName));
-                    metadata.Add(("Description", null, description));
-                    metadata.Add(("Groups", null, groups));
+                    metadata.Add(
+                        ("DisplayName", null, tableDisplayName));
+
+                    metadata.Add(
+                        ("Description", null, description));
+
+                    metadata.Add(
+                        ("Groups", null, groups));
                 }
                 else
                 {
                     dc.SetTableDisplayName(tableDisplayName);
-                    dc.SetTableProperty("Description", description);
-                    dc.SetTableProperty("Groups", groups);
+
+                    dc.SetTableProperty(
+                        "Description",
+                        description);
+
+                    dc.SetTableProperty(
+                        "Groups",
+                        groups);
                 }
 
-                // Set PK column extended properties
-                currentColumn = pkColumn.Name;
-                operation = "Primary key metadata";
-
-                SetColumnMetadataProperties(dc, pkColumn, metadata);
-
-                // Add and configure non-PK columns
-                foreach (Column column in columns)
+                // Add missing ordinary columns and metadata.
+                foreach (var column in columns)
                 {
-                    if (column.Name.Equals(pkColumn.Name, StringComparison.OrdinalIgnoreCase))
-                        continue;
-
-                    string cleanDataType = column.DataType?.Trim().ToLowerInvariant() ?? "";
-                    bool isStringColumn = cleanDataType.Contains("varchar") ||
-                                          cleanDataType.Contains("char") ||
-                                          cleanDataType.Contains("text");
-
-                    string targetType = column.DataType ?? (isStringColumn ? "TEXT" : "INTEGER");
-                    if (isStringColumn && cleanDataType.Contains("("))
-                    {
-                        targetType = targetType.Split('(')[0].Trim();
-                    }
-
-                    int? finalLength = null;
-                    if (isStringColumn)
-                    {
-                        if (column.MaxLength > 0 || column.MaxLength == -1)
-                            finalLength = column.MaxLength;
-                        else if (column.Precision > 0)
-                            finalLength = column.Precision;
-                        else
-                            finalLength = 255;
-                    }
-                    else
-                    {
-                        if (column.MaxLength > 0 || column.MaxLength == -1)
-                            finalLength = column.MaxLength;
-                    }
-
-                    if (sqlType == SqlType.PostgreSql || sqlType == SqlType.MySql)
-                    {
-                        targetType = NormalizeServerType(sqlType, targetType);
-                        if (targetType.Equals("TEXT", StringComparison.OrdinalIgnoreCase) ||
-                            targetType.Equals("LONGTEXT", StringComparison.OrdinalIgnoreCase) ||
-                            targetType.Equals("BYTEA", StringComparison.OrdinalIgnoreCase) ||
-                            targetType.Equals("LONGBLOB", StringComparison.OrdinalIgnoreCase))
-                            finalLength = null;
-                    }
-
-                    var opt = new DynamicClass.ColumnAddOptions
-                    {
-                        Name = column.Name,
-                        Type = targetType,
-                        Nullable = column.Nullable,
-                        Identity = column.Identity,
-                        DefaultSql = NormalizeDefault(sqlType, targetType, column.DefaultValue?.ToString()),
-                        Length = finalLength,
-                        Precision = !isStringColumn && column.Precision > 0 ? (int?)column.Precision : null,
-                        Scale = !isStringColumn && column.Scale > 0 ? (int?)column.Scale : null
-                    };
-
                     currentColumn = column.Name;
-                    operation = "Add column";
-                    dc.AddColumn(opt);
+
+                    if (!keys.Contains(column) &&
+                        provisioned?.Contains(column.Name) != true)
+                    {
+                        operation = "Add column";
+
+                        bool added = dc.AddColumn(
+                            BuildColumnOptions(
+                                sqlType,
+                                column,
+                                provisioned != null));
+
+                        if (provisioned != null && !added)
+                        {
+                            throw new InvalidOperationException(
+                                dc.LastErrorMessage,
+                                dc.LastException);
+                        }
+                    }
+
                     operation = "Column metadata";
 
-                    // Set column-level extended properties
-                    SetColumnMetadataProperties(dc, column,metadata);
+                    SetColumnMetadataProperties(
+                        dc,
+                        column,
+                        metadata);
                 }
+
                 if (metadata != null)
                 {
                     currentColumn = "";
+
                     operation = "Batch SQL Server metadata";
 
                     dc.WriteSqlServerMetadataBatch(metadata);
@@ -766,8 +862,120 @@ public static class DynamicDatabaseTable
         }
         catch (Exception ex)
         {
-            throw new InvalidOperationException($"{sqlType} schema synchronization failed. Schema: {schema}; Table: {currentTable}; Column: {currentColumn}; Operation: {operation}. {ex.GetBaseException().Message}", ex);
+            throw new InvalidOperationException(
+                $"{sqlType} schema synchronization failed. " +
+                $"Schema: {schema}; " +
+                $"Table: {currentTable}; " +
+                $"Column: {currentColumn}; " +
+                $"Operation: {operation}. " +
+                $"{ex.GetBaseException().Message}",
+                ex);
         }
+    }
+
+    private static DynamicClass.ColumnAddOptions BuildColumnOptions(
+    SqlType sqlType,
+    Column column,
+    bool fullCreate = false)
+    {
+        string cleanDataType =
+            column.DataType?.Trim().ToLowerInvariant() ?? "";
+
+        bool isStringColumn =
+            cleanDataType.Contains("varchar") ||
+            cleanDataType.Contains("char") ||
+            cleanDataType.Contains("text");
+
+        string targetType =
+            column.DataType ??
+            (isStringColumn ? "TEXT" : "INTEGER");
+
+        if (!fullCreate &&
+            isStringColumn &&
+            cleanDataType.Contains("("))
+        {
+            targetType = targetType.Split('(')[0].Trim();
+        }
+
+        int? finalLength = null;
+
+        if (isStringColumn)
+        {
+            if (column.MaxLength > 0 ||
+                column.MaxLength == -1)
+            {
+                finalLength = column.MaxLength;
+            }
+            else if (column.Precision > 0)
+            {
+                finalLength = column.Precision;
+            }
+            else
+            {
+                finalLength = 255;
+            }
+        }
+        else
+        {
+            if (column.MaxLength > 0 ||
+                column.MaxLength == -1)
+            {
+                finalLength = column.MaxLength;
+            }
+        }
+
+        if (sqlType == SqlType.PostgreSql ||
+            sqlType == SqlType.MySql)
+        {
+            targetType = NormalizeServerType(
+                sqlType,
+                targetType);
+
+            if (targetType.Equals(
+                    "TEXT",
+                    StringComparison.OrdinalIgnoreCase) ||
+                targetType.Equals(
+                    "LONGTEXT",
+                    StringComparison.OrdinalIgnoreCase) ||
+                targetType.Equals(
+                    "BYTEA",
+                    StringComparison.OrdinalIgnoreCase) ||
+                targetType.Equals(
+                    "LONGBLOB",
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                finalLength = null;
+            }
+        }
+
+        return new DynamicClass.ColumnAddOptions
+        {
+            Name = column.Name,
+
+            Type = targetType,
+
+            Nullable = column.Nullable,
+
+            Identity = column.Identity,
+
+            DefaultSql = NormalizeDefault(
+                sqlType,
+                targetType,
+                (fullCreate ? column.DefaultSql : null)
+                    ?? column.DefaultValue?.ToString()),
+
+            Length = finalLength,
+
+            Precision =
+                !isStringColumn && column.Precision > 0
+                    ? (int?)column.Precision
+                    : null,
+
+            Scale =
+                !isStringColumn && column.Scale > 0
+                    ? (int?)column.Scale
+                    : null
+        };
     }
 
     //private static void SetColumnMetadataProperties(DynamicClass dc, Column column)
